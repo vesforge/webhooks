@@ -1,0 +1,56 @@
+package core
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+)
+
+// ErrInvalidIdentifier is returned when a SQL schema or table prefix contains unsafe characters.
+var ErrInvalidIdentifier = errors.New("webhooks: invalid SQL identifier")
+
+// DBTX abstracts query execution across *sql.DB and *sql.Tx.
+type DBTX interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// TxExtractor retrieves an active transaction from ctx, returning nil when none is present.
+type TxExtractor func(ctx context.Context) DBTX
+
+type txContextKey struct{}
+
+// WithTx attaches an active database transaction to ctx.
+func WithTx(ctx context.Context, tx DBTX) context.Context {
+	return context.WithValue(ctx, txContextKey{}, tx)
+}
+
+// TxFromContext retrieves a transaction attached via WithTx.
+func TxFromContext(ctx context.Context) (DBTX, bool) {
+	tx, ok := ctx.Value(txContextKey{}).(DBTX)
+	if !ok || tx == nil {
+		return nil, false
+	}
+	return tx, true
+}
+
+// ValidateSQLIdentifier checks that name is empty or matches [a-zA-Z_][a-zA-Z0-9_]*.
+func ValidateSQLIdentifier(name string) error {
+	if name == "" {
+		return nil
+	}
+	for i := 0; i < len(name); i++ {
+		ch := name[i]
+		isLetter := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
+		isDigit := ch >= '0' && ch <= '9'
+		if i == 0 && !isLetter {
+			return fmt.Errorf("%w: %q", ErrInvalidIdentifier, name)
+		}
+		if !isLetter && !isDigit {
+			return fmt.Errorf("%w: %q", ErrInvalidIdentifier, name)
+		}
+	}
+	return nil
+}

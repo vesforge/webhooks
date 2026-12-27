@@ -1,0 +1,335 @@
+package webhooks
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+
+	laravel "go.laravel.com"
+	"go.laravel.com/console"
+
+	"github.com/vesforge/webhooks/core"
+	"github.com/vesforge/webhooks/outbound"
+)
+
+const (
+	defaultPruneAfter  = 7 * 24 * time.Hour
+	defaultPruneLimit  = 1000
+	defaultReplayLimit = 100
+)
+
+var (
+	_ laravel.Command = (*dispatchCommand)(nil)
+	_ laravel.Command = (*replayCommand)(nil)
+	_ laravel.Command = (*pruneCommand)(nil)
+)
+
+type dispatchCommand struct {
+	cfg           Config
+	storeOverride core.Store
+	extraOpts     []outbound.DispatcherOption
+}
+
+func (*dispatchCommand) Name() string { return "webhooks:dispatch" }
+
+func (*dispatchCommand) Description() string {
+	return "Dispatch pending outbound webhook deliveries"
+}
+
+func (*dispatchCommand) LongRunning() bool { return true }
+
+func (cmd *dispatchCommand) Run(ctx context.Context, c *console.Console) error {
+	store := cmd.storeOverride
+	if store == nil {
+		var err error
+		store, err = StoresFromContext(ctx, cmd.cfg)
+		if err != nil {
+			return err
+		}
+	}
+
+	var opts []outbound.DispatcherOption
+	if cmd.cfg.WorkerID != "" {
+		opts = append(opts, outbound.WithWorkerID(cmd.cfg.WorkerID))
+	}
+	if cmd.cfg.BatchSize > 0 {
+		opts = append(opts, outbound.WithBatchSize(cmd.cfg.BatchSize))
+	}
+	if cmd.cfg.PollInterval > 0 {
+		opts = append(opts, outbound.WithPollInterval(cmd.cfg.PollInterval))
+	}
+	if cmd.cfg.LeaseDuration > 0 {
+		opts = append(opts, outbound.WithLeaseDuration(cmd.cfg.LeaseDuration))
+	}
+	if cmd.cfg.BaseBackoff > 0 || cmd.cfg.MaxBackoff > 0 {
+		opts = append(opts, outbound.WithBackoff(cmd.cfg.BaseBackoff, cmd.cfg.MaxBackoff))
+	}
+	if cmd.cfg.RequestTimeout > 0 {
+		opts = append(opts, outbound.WithRequestTimeout(cmd.cfg.RequestTimeout))
+	}
+	if cmd.cfg.MaxResponseBytes > 0 {
+		opts = append(opts, outbound.WithMaxResponseBytes(cmd.cfg.MaxResponseBytes))
+	}
+	if cmd.cfg.CircuitFailureThreshold < 0 {
+		opts = append(opts, outbound.WithCircuitBreaker(0, cmd.cfg.CircuitCooldown))
+	} else if cmd.cfg.CircuitFailureThreshold > 0 {
+		opts = append(opts, outbound.WithCircuitBreaker(cmd.cfg.CircuitFailureThreshold, cmd.cfg.CircuitCooldown))
+	} else if cmd.cfg.CircuitCooldown > 0 {
+		opts = append(opts, outbound.WithCircuitBreaker(5, cmd.cfg.CircuitCooldown))
+	}
+	if cmd.cfg.AutoDisableThreshold > 0 {
+		opts = append(opts, outbound.WithAutoDisableThreshold(cmd.cfg.AutoDisableThreshold))
+	}
+	if cmd.cfg.AllowHTTP {
+		opts = append(opts, outbound.WithAllowHTTP(true))
+	}
+	if cmd.cfg.AllowLoopbackForTesting {
+		opts = append(opts, outbound.WithAllowLoopbackForTesting(true))
+	}
+	opts = append(opts, cmd.extraOpts...)
+
+	dispatcher, err := outbound.NewDispatcher(store, opts...)
+	if err != nil {
+		return err
+	}
+
+	c.Info("Starting webhook dispatcher...")
+	err = dispatcher.Run(ctx)
+	if errors.Is(err, context.Canceled) {
+		return nil
+	}
+	return err
+}
+
+type replayCommand struct {
+	cfg            Config
+	deliveryID     string
+	endpointID     string
+	limit          int
+	enableEndpoint bool
+	storeOverride  core.Store
+	clock          core.Clock
+}
+
+func (*replayCommand) Name() string { return "webhooks:replay" }
+
+func (*replayCommand) Description() string {
+	return "Replay dead outbound webhook deliveries"
+}
+
+func (cmd *replayCommand) Flags(flags *flag.FlagSet) {
+	flags.StringVar(&cmd.deliveryID, "id", "", "Dead delivery ID to replay")
+	flags.StringVar(&cmd.endpointID, "endpoint", "", "Replay dead deliveries for this endpoint ID")
+	flags.IntVar(&cmd.limit, "limit", defaultReplayLimit, "Maximum dead deliveries to replay when -id is omitted")
+	flags.BoolVar(&cmd.enableEndpoint, "enable-endpoint", false, "Enable the target endpoint before replaying dead deliveries")
+}
+
+func (cmd *replayCommand) Run(ctx context.Context, c *console.Console) error {
+	store := cmd.storeOverride
+	if store == nil {
+		var err error
+		store, err = StoresFromContext(ctx, cmd.cfg)
+		if err != nil {
+			return err
+		}
+	}
+
+	clk := cmd.clock
+	if clk == nil {
+		clk = core.RealClock{}
+	}
+	now := clk.Now().UTC()
+
+	id := strings.TrimSpace(cmd.deliveryID)
+	endpointID := strings.TrimSpace(cmd.endpointID)
+
+	if cmd.enableEndpoint && endpointID != "" {
+		if err := store.EnableEndpoint(ctx, endpointID, now); err != nil {
+			return err
+		}
+	}
+
+	if id != "" {
+		if cmd.enableEndpoint && endpointID == "" {
+			del, found, err := lookupDelivery(ctx, store, id)
+			if err != nil {
+				return err
+			}
+			if found && del.EndpointID != "" && (del.Status == "" || del.Status == core.DeliveryDead) {
+				if err := store.EnableEndpoint(ctx, del.EndpointID, now); err != nil {
+					return err
+				}
+			}
+		}
+		disabledEndpoint := lookupDisabledEndpointForDelivery(ctx, store, id)
+		if err := store.Replay(ctx, id, now); err != nil {
+			return err
+		}
+		if disabledEndpoint != "" {
+			c.Warnf("Endpoint %s is disabled; replayed delivery %s will be marked dead unless the endpoint is enabled", disabledEndpoint, id)
+		}
+		c.Successf("Replayed delivery %s", id)
+		return nil
+	}
+
+	limit := cmd.limit
+	if limit <= 0 {
+		limit = defaultReplayLimit
+	}
+
+	var disabledEndpoints []string
+	if endpointID != "" {
+		if ep, err := store.GetEndpoint(ctx, endpointID); err == nil && ep.Status == core.EndpointDisabled {
+			disabledEndpoints = []string{ep.ID}
+		}
+	} else {
+		disabledEndpoints = findDisabledEndpointsForDeadDeliveries(ctx, store, limit)
+	}
+
+	replayed, err := store.ReplayDeadByEndpoint(ctx, endpointID, limit, now)
+	if err != nil {
+		return err
+	}
+
+	if replayed > 0 && len(disabledEndpoints) > 0 {
+		c.Warnf("Target endpoint(s) %s disabled; replayed deliveries will be marked dead unless enabled", strings.Join(disabledEndpoints, ", "))
+	} else if endpointID != "" && len(disabledEndpoints) > 0 {
+		c.Warnf("Endpoint %s is disabled", endpointID)
+	}
+
+	c.Successf("Replayed %d dead deliveries", replayed)
+	return nil
+}
+
+type ctxDeliveryGetter interface {
+	GetDelivery(ctx context.Context, id string) (core.Delivery, error)
+}
+
+type memDeliveryGetter interface {
+	GetDelivery(id string) (core.Delivery, bool)
+}
+
+type ctxDeliveryLister interface {
+	ListDeliveries(ctx context.Context, filter core.DeliveryFilter) ([]core.Delivery, error)
+}
+
+type memDeliveryLister interface {
+	ListDeliveries(filter core.DeliveryFilter) []core.Delivery
+}
+
+func lookupDelivery(ctx context.Context, store core.Store, deliveryID string) (core.Delivery, bool, error) {
+	switch g := store.(type) {
+	case ctxDeliveryGetter:
+		d, err := g.GetDelivery(ctx, deliveryID)
+		if err != nil {
+			return core.Delivery{}, false, err
+		}
+		return d, true, nil
+	case memDeliveryGetter:
+		d, ok := g.GetDelivery(deliveryID)
+		if !ok {
+			return core.Delivery{}, false, core.ErrDeliveryNotFound
+		}
+		return d, true, nil
+	default:
+		return core.Delivery{}, false, nil
+	}
+}
+
+func lookupDisabledEndpointForDelivery(ctx context.Context, store core.Store, deliveryID string) string {
+	del, ok, err := lookupDelivery(ctx, store, deliveryID)
+	if err != nil || !ok || del.EndpointID == "" {
+		return ""
+	}
+	ep, err := store.GetEndpoint(ctx, del.EndpointID)
+	if err == nil && ep.Status == core.EndpointDisabled {
+		return ep.ID
+	}
+	return ""
+}
+
+func findDisabledEndpointsForDeadDeliveries(ctx context.Context, store core.Store, limit int) []string {
+	filter := core.DeliveryFilter{
+		Status: core.DeliveryDead,
+		Limit:  limit,
+	}
+	var dead []core.Delivery
+	switch l := store.(type) {
+	case ctxDeliveryLister:
+		items, err := l.ListDeliveries(ctx, filter)
+		if err != nil {
+			return nil
+		}
+		dead = items
+	case memDeliveryLister:
+		dead = l.ListDeliveries(filter)
+	default:
+		return nil
+	}
+
+	seen := make(map[string]struct{})
+	var disabled []string
+	for _, d := range dead {
+		if d.EndpointID == "" {
+			continue
+		}
+		if _, exists := seen[d.EndpointID]; exists {
+			continue
+		}
+		seen[d.EndpointID] = struct{}{}
+		if ep, err := store.GetEndpoint(ctx, d.EndpointID); err == nil && ep.Status == core.EndpointDisabled {
+			disabled = append(disabled, ep.ID)
+		}
+	}
+	sort.Strings(disabled)
+	return slices.Compact(disabled)
+}
+
+type pruneCommand struct {
+	cfg           Config
+	storeOverride core.Store
+	clock         core.Clock
+}
+
+func (*pruneCommand) Name() string { return "webhooks:prune" }
+
+func (*pruneCommand) Description() string {
+	return "Prune delivered webhook deliveries and expired inbound deduplication records"
+}
+
+func (cmd *pruneCommand) Run(ctx context.Context, c *console.Console) error {
+	store := cmd.storeOverride
+	if store == nil {
+		var err error
+		store, err = StoresFromContext(ctx, cmd.cfg)
+		if err != nil {
+			return err
+		}
+	}
+
+	clk := cmd.clock
+	if clk == nil {
+		clk = core.RealClock{}
+	}
+	pruneAfter := cmd.cfg.PruneAfter
+	if pruneAfter <= 0 {
+		pruneAfter = defaultPruneAfter
+	}
+	cutoff := clk.Now().UTC().Add(-pruneAfter)
+
+	deliveriesDeleted, err := store.PruneDeliveries(ctx, cutoff, defaultPruneLimit)
+	if err != nil {
+		return err
+	}
+	inboundDeleted, err := store.PruneInbound(ctx, cutoff, defaultPruneLimit)
+	if err != nil {
+		return err
+	}
+
+	c.Successf("Pruned deliveries=%d inbound=%d", deliveriesDeleted, inboundDeleted)
+	return nil
+}
