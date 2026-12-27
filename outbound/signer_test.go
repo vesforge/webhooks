@@ -61,25 +61,24 @@ func TestSignStandardWebhooks(t *testing.T) {
 		t.Fatalf("first signature = %q, want %q", parts[0], wantSig)
 	}
 
-	// Raw UTF-8 fallback when no whsec_ prefix.
-	rawUTF8 := "plain-utf8-secret"
-	hdrRaw, err := SignStandardWebhooks("msg_123", ts, payload, rawUTF8)
+	// Base64 secret without whsec_ prefix is still base64-decoded per Standard Webhooks v1.
+	b64NoPrefix := base64.StdEncoding.EncodeToString(rawKey)
+	hdrNoPrefix, err := SignStandardWebhooks("msg_123", ts, payload, b64NoPrefix)
 	if err != nil {
-		t.Fatalf("SignStandardWebhooks raw err = %v", err)
+		t.Fatalf("SignStandardWebhooks unprefixed base64 err = %v", err)
 	}
-	macRaw := hmac.New(sha256.New, []byte(rawUTF8))
-	macRaw.Write([]byte("msg_123.1735689600."))
-	macRaw.Write(payload)
-	wantRawSig := "v1," + base64.StdEncoding.EncodeToString(macRaw.Sum(nil))
-	if got := hdrRaw.Get("webhook-signature"); got != wantRawSig {
-		t.Fatalf("raw webhook-signature = %q, want %q", got, wantRawSig)
+	if got := hdrNoPrefix.Get("webhook-signature"); got != wantSig {
+		t.Fatalf("unprefixed base64 webhook-signature = %q, want %q", got, wantSig)
 	}
 }
 
 func TestSignStandardWebhooks_Errors(t *testing.T) {
 	ts := time.Unix(1735689600, 0).UTC()
-	if _, err := SignStandardWebhooks("", ts, []byte("{}"), "secret"); !errors.Is(err, ErrMissingDeliveryID) {
+	if _, err := SignStandardWebhooks("", ts, []byte("{}"), "YQ=="); !errors.Is(err, ErrMissingDeliveryID) {
 		t.Fatalf("empty id err = %v, want ErrMissingDeliveryID", err)
+	}
+	if _, err := SignStandardWebhooks("msg_1", time.Time{}, []byte("{}"), "YQ=="); !errors.Is(err, ErrInvalidTimestamp) {
+		t.Fatalf("zero timestamp err = %v, want ErrInvalidTimestamp", err)
 	}
 	if _, err := SignStandardWebhooks("msg_1", ts, []byte("{}")); !errors.Is(err, ErrInvalidSecret) {
 		t.Fatalf("no secrets err = %v, want ErrInvalidSecret", err)
@@ -92,6 +91,9 @@ func TestSignStandardWebhooks_Errors(t *testing.T) {
 	}
 	if _, err := SignStandardWebhooks("msg_1", ts, []byte("{}"), "whsec_!!!not-base64!!!"); !errors.Is(err, ErrInvalidSecret) {
 		t.Fatalf("bad base64 whsec_ err = %v, want ErrInvalidSecret", err)
+	}
+	if _, err := SignStandardWebhooks("msg_1", ts, []byte("{}"), "!!!not-base64!!!"); !errors.Is(err, ErrInvalidSecret) {
+		t.Fatalf("bad unprefixed base64 err = %v, want ErrInvalidSecret", err)
 	}
 }
 

@@ -2,6 +2,7 @@ package core
 
 import (
 	"errors"
+	"log/slog"
 	"time"
 )
 
@@ -31,6 +32,8 @@ var (
 	ErrEmptyEndpointID        = errors.New("webhooks: endpoint id is required")
 	ErrEmptyURL               = errors.New("webhooks: endpoint url is required")
 	ErrEmptyEventType         = errors.New("webhooks: event type is required")
+	ErrEmptyWorkerID          = errors.New("webhooks: worker id is required")
+	ErrEmptySecret            = errors.New("webhooks: endpoint secret is required")
 	ErrNoMatchingEndpoints    = errors.New("webhooks: no matching active endpoints")
 )
 
@@ -74,8 +77,8 @@ const (
 type Endpoint struct {
 	ID                      string
 	URL                     string
-	Secret                  string
-	PreviousSecret          string
+	Secret                  string `json:"-"`
+	PreviousSecret          string `json:"-"`
 	PreviousSecretExpiresAt *time.Time
 	EventTypes              []string
 	Status                  EndpointStatus
@@ -87,6 +90,27 @@ type Endpoint struct {
 	Metadata                map[string]string
 	CreatedAt               time.Time
 	UpdatedAt               time.Time
+}
+
+// LogValue redacts signing secrets when an Endpoint is emitted to slog.
+func (ep Endpoint) LogValue() slog.Value {
+	secret := ""
+	if ep.Secret != "" {
+		secret = "[REDACTED]"
+	}
+	prevSecret := ""
+	if ep.PreviousSecret != "" {
+		prevSecret = "[REDACTED]"
+	}
+	return slog.GroupValue(
+		slog.String("id", ep.ID),
+		slog.String("url", ep.URL),
+		slog.String("secret", secret),
+		slog.String("previous_secret", prevSecret),
+		slog.String("status", string(ep.Status)),
+		slog.String("circuit_state", string(ep.CircuitState)),
+		slog.Int("consecutive_failures", ep.ConsecutiveFailures),
+	)
 }
 
 // Delivery represents a queued or processed outbound webhook delivery record.
@@ -161,13 +185,15 @@ type FailureTransition struct {
 }
 
 // Apply increments consecutive failures on ep and evaluates circuit-open and auto-disable rules.
+// A failure while CircuitHalfOpen always re-opens the circuit when FailureThreshold > 0.
 func (p FailurePolicy) Apply(ep Endpoint, now time.Time) FailureTransition {
 	nowUTC := now.UTC()
+	wasHalfOpen := ep.CircuitState == CircuitHalfOpen
 	ep.ConsecutiveFailures++
 	ep.UpdatedAt = nowUTC
 
 	var tr FailureTransition
-	if p.FailureThreshold > 0 && ep.ConsecutiveFailures >= p.FailureThreshold {
+	if p.FailureThreshold > 0 && (wasHalfOpen || ep.ConsecutiveFailures >= p.FailureThreshold) {
 		ep.CircuitState = CircuitOpen
 		openUntil := nowUTC.Add(p.Cooldown)
 		ep.CircuitOpenUntil = &openUntil

@@ -1,3 +1,4 @@
+// Package postgres implements core.Store using database/sql for PostgreSQL.
 package postgres
 
 import (

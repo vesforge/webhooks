@@ -1,18 +1,32 @@
 package inbound
 
 import (
+	"container/heap"
 	"context"
+	"errors"
 	"sync"
 	"time"
 
 	"github.com/vesforge/webhooks/core"
 )
 
-const defaultDedupTTL = 24 * time.Hour
+const (
+	defaultDedupTTL              = 24 * time.Hour
+	defaultMemoryDedupMaxEntries = 100_000
+	dedupReleaseTimeout          = 5 * time.Second
+	maxDedupSourceLen            = 128
+	maxDedupEventIDLen           = 255
+)
 
-// Deduplicator records verified inbound webhook event IDs to suppress duplicates.
+// ErrDedupCapacityExceeded is returned by MemoryDeduplicator when max entries is reached
+// and no expired entries can be evicted.
+var ErrDedupCapacityExceeded = errors.New("inbound: deduplicator capacity exceeded")
+
+// Deduplicator records verified inbound webhook event IDs to suppress duplicates
+// and releases markers when downstream processing fails transiently or panics.
 type Deduplicator interface {
 	RecordIfAbsent(ctx context.Context, source, eventID string, receivedAt, expiresAt time.Time) (bool, error)
+	Delete(ctx context.Context, source, eventID string) error
 }
 
 // DedupOption configures deduplication behavior on a Verifier.
@@ -44,6 +58,38 @@ type dedupKey struct {
 	eventID string
 }
 
+type expiryItem struct {
+	key       dedupKey
+	expiresAt time.Time
+	index     int
+}
+
+type expiryMinHeap []*expiryItem
+
+func (h expiryMinHeap) Len() int           { return len(h) }
+func (h expiryMinHeap) Less(i, j int) bool { return h[i].expiresAt.Before(h[j].expiresAt) }
+func (h expiryMinHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].index = i
+	h[j].index = j
+}
+
+func (h *expiryMinHeap) Push(x any) {
+	item := x.(*expiryItem)
+	item.index = len(*h)
+	*h = append(*h, item)
+}
+
+func (h *expiryMinHeap) Pop() any {
+	old := *h
+	n := len(old)
+	item := old[n-1]
+	old[n-1] = nil
+	item.index = -1
+	*h = old[:n-1]
+	return item
+}
+
 // MemoryDedupOption configures a MemoryDeduplicator.
 type MemoryDedupOption func(*MemoryDeduplicator)
 
@@ -56,11 +102,22 @@ func WithMemoryDedupClock(clock core.Clock) MemoryDedupOption {
 	}
 }
 
-// MemoryDeduplicator is an in-memory, concurrency-safe Deduplicator that evicts expired entries.
+// WithMaxEntries bounds the maximum number of active entries retained by MemoryDeduplicator.
+// Setting n <= 0 disables the entry cap.
+func WithMaxEntries(n int) MemoryDedupOption {
+	return func(d *MemoryDeduplicator) {
+		d.maxEntries = n
+	}
+}
+
+// MemoryDeduplicator is an in-memory, concurrency-safe Deduplicator that uses a min-heap
+// for lazy expiration eviction and optional bounded capacity.
 type MemoryDeduplicator struct {
-	mu      sync.Mutex
-	clock   core.Clock
-	entries map[dedupKey]time.Time
+	mu         sync.Mutex
+	clock      core.Clock
+	maxEntries int
+	entries    map[dedupKey]*expiryItem
+	expiries   expiryMinHeap
 }
 
 var _ Deduplicator = (*MemoryDeduplicator)(nil)
@@ -68,8 +125,9 @@ var _ Deduplicator = (*MemoryDeduplicator)(nil)
 // NewMemoryDeduplicator creates a new MemoryDeduplicator.
 func NewMemoryDeduplicator(opts ...MemoryDedupOption) *MemoryDeduplicator {
 	d := &MemoryDeduplicator{
-		clock:   core.RealClock{},
-		entries: make(map[dedupKey]time.Time),
+		clock:      core.RealClock{},
+		maxEntries: defaultMemoryDedupMaxEntries,
+		entries:    make(map[dedupKey]*expiryItem),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -85,23 +143,55 @@ func (d *MemoryDeduplicator) RecordIfAbsent(_ context.Context, source, eventID s
 	if now.IsZero() {
 		now = d.clock.Now().UTC()
 	}
+	exp := expiresAt.UTC()
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	for k, exp := range d.entries {
-		if !exp.After(now) {
-			delete(d.entries, k)
-		}
-	}
+	d.evictExpiredLocked(now)
 
 	k := dedupKey{source: source, eventID: eventID}
-	if exp, ok := d.entries[k]; ok && exp.After(now) {
-		return false, nil
+	if existing, ok := d.entries[k]; ok {
+		if existing.expiresAt.After(now) {
+			return false, nil
+		}
+		existing.expiresAt = exp
+		heap.Fix(&d.expiries, existing.index)
+		return true, nil
 	}
 
-	d.entries[k] = expiresAt.UTC()
+	if d.maxEntries > 0 && len(d.entries) >= d.maxEntries {
+		return false, ErrDedupCapacityExceeded
+	}
+
+	item := &expiryItem{key: k, expiresAt: exp}
+	d.entries[k] = item
+	heap.Push(&d.expiries, item)
 	return true, nil
+}
+
+// Delete removes a previously recorded deduplication marker so retries can be processed.
+func (d *MemoryDeduplicator) Delete(_ context.Context, source, eventID string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	k := dedupKey{source: source, eventID: eventID}
+	if item, ok := d.entries[k]; ok {
+		heap.Remove(&d.expiries, item.index)
+		delete(d.entries, k)
+	}
+	return nil
+}
+
+func (d *MemoryDeduplicator) evictExpiredLocked(now time.Time) {
+	for d.expiries.Len() > 0 {
+		head := d.expiries[0]
+		if head.expiresAt.After(now) {
+			break
+		}
+		heap.Pop(&d.expiries)
+		delete(d.entries, head.key)
+	}
 }
 
 // StoreDeduplicator adapts a core.InboundStore to the Deduplicator interface.
@@ -122,4 +212,9 @@ func NewStoreDeduplicator(store core.InboundStore) (*StoreDeduplicator, error) {
 // RecordIfAbsent delegates deduplication persistence to the underlying core.InboundStore.
 func (s *StoreDeduplicator) RecordIfAbsent(ctx context.Context, source, eventID string, receivedAt, expiresAt time.Time) (bool, error) {
 	return s.store.RecordIfAbsent(ctx, source, eventID, receivedAt, expiresAt)
+}
+
+// Delete delegates marker removal to the underlying core.InboundStore.
+func (s *StoreDeduplicator) Delete(ctx context.Context, source, eventID string) error {
+	return s.store.DeleteInbound(ctx, source, eventID)
 }

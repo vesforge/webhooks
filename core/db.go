@@ -1,3 +1,5 @@
+// Package core defines domain types, sentinel errors, store interfaces,
+// transaction helpers, and an in-memory store for webhooks.
 package core
 
 import (
@@ -7,8 +9,16 @@ import (
 	"fmt"
 )
 
-// ErrInvalidIdentifier is returned when a SQL schema or table prefix contains unsafe characters.
+// ErrInvalidIdentifier is returned when a SQL schema or table prefix contains unsafe characters or exceeds length limits.
 var ErrInvalidIdentifier = errors.New("webhooks: invalid SQL identifier")
+
+const (
+	// MaxSchemaLength is the maximum allowed byte length for a SQL schema name.
+	MaxSchemaLength = 63
+	// MaxTablePrefixLength is the maximum allowed byte length for a SQL table prefix
+	// so prefix + "_" + longest index name fits within the 63-byte identifier limit.
+	MaxTablePrefixLength = 20
+)
 
 // DBTX abstracts query execution across *sql.DB and *sql.Tx.
 type DBTX interface {
@@ -36,10 +46,24 @@ func TxFromContext(ctx context.Context) (DBTX, bool) {
 	return tx, true
 }
 
-// ValidateSQLIdentifier checks that name is empty or matches [a-zA-Z_][a-zA-Z0-9_]*.
+// ValidateSQLIdentifier checks that name is empty or matches [a-zA-Z_][a-zA-Z0-9_]*
+// and does not exceed MaxSchemaLength bytes.
 func ValidateSQLIdentifier(name string) error {
+	return validateSQLIdentifierMax(name, MaxSchemaLength)
+}
+
+// ValidateTablePrefix checks that prefix is empty or matches [a-zA-Z_][a-zA-Z0-9_]*
+// and does not exceed MaxTablePrefixLength bytes.
+func ValidateTablePrefix(prefix string) error {
+	return validateSQLIdentifierMax(prefix, MaxTablePrefixLength)
+}
+
+func validateSQLIdentifierMax(name string, maxLen int) error {
 	if name == "" {
 		return nil
+	}
+	if len(name) > maxLen {
+		return fmt.Errorf("%w: %q exceeds maximum length %d", ErrInvalidIdentifier, name, maxLen)
 	}
 	for i := 0; i < len(name); i++ {
 		ch := name[i]

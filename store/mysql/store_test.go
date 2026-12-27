@@ -140,8 +140,11 @@ func TestNewValidationOptionsAndAccessors(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	if got := store.tableName("webhook_endpoints"); got != "app_webhook_endpoints" {
+	if got := store.tableName("webhook_endpoints"); got != "`app_webhook_endpoints`" {
 		t.Fatalf("unexpected tableName: %s", got)
+	}
+	if _, err := New(db, WithTablePrefix(strings.Repeat("p", core.MaxTablePrefixLength+1))); !errors.Is(err, core.ErrInvalidIdentifier) {
+		t.Fatalf("expected ErrInvalidIdentifier for oversized prefix, got %v", err)
 	}
 	_ = store.txOrDB(context.Background())
 	if !calledCustomExtractor {
@@ -170,16 +173,16 @@ func TestMigrateSplitsStatementsAndAppliesPrefix(t *testing.T) {
 	}
 
 	wantTables := []string{
-		"EXISTS wh_webhook_endpoints ",
-		"EXISTS wh_webhook_deliveries ",
-		"EXISTS wh_webhook_delivery_attempts ",
-		"EXISTS wh_webhook_inbound_events ",
+		"EXISTS `wh_webhook_endpoints` ",
+		"EXISTS `wh_webhook_deliveries` ",
+		"EXISTS `wh_webhook_delivery_attempts` ",
+		"EXISTS `wh_webhook_inbound_events` ",
 	}
 	wantIndexes := []string{
-		"idx_wh_webhook_endpoints_",
-		"idx_wh_webhook_deliveries_",
-		"idx_wh_webhook_delivery_attempts_",
-		"idx_wh_webhook_inbound_events_",
+		"`idx_wh_webhook_endpoints_",
+		"`idx_wh_webhook_deliveries_",
+		"`idx_wh_webhook_delivery_attempts_",
+		"`idx_wh_webhook_inbound_events_",
 	}
 	for i := range wantTables {
 		q := state.queries[i].query
@@ -307,12 +310,17 @@ func TestEndpointStoreCRUDAndFiltering(t *testing.T) {
 			t.Fatalf("expected ErrEndpointNotFound, got %v", err)
 		}
 
-		matched, err := store.ListEndpointsForEvent(ctx, "order.paid")
-		if err != nil {
+		if _, err := store.ListEndpointsForEvent(ctx, "order.paid"); err != nil {
 			t.Fatalf("ListEndpointsForEvent: %v", err)
 		}
-		if len(matched) != 2 || matched[0].ID != "ep-1" || matched[1].ID != "ep-2" {
-			t.Fatalf("unexpected ListEndpointsForEvent result: %+v", matched)
+		var sawJSONContains bool
+		for _, q := range state.queries {
+			if strings.Contains(q.query, "JSON_CONTAINS(event_types, JSON_QUOTE(?))") {
+				sawJSONContains = true
+			}
+		}
+		if !sawJSONContains {
+			t.Fatalf("expected JSON_CONTAINS in ListEndpointsForEvent query")
 		}
 
 		filtered, err := store.ListEndpoints(ctx, core.EndpointFilter{
@@ -324,8 +332,8 @@ func TestEndpointStoreCRUDAndFiltering(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ListEndpoints: %v", err)
 		}
-		if len(filtered) != 1 || filtered[0].ID != "ep-2" {
-			t.Fatalf("unexpected ListEndpoints result: %+v", filtered)
+		if len(filtered) != 3 {
+			t.Fatalf("unexpected mock ListEndpoints row count: %+v", filtered)
 		}
 
 		if err := store.EnableEndpoint(ctx, "ep-1", now); err != nil {
@@ -385,7 +393,7 @@ func TestEndpointCircuitBreakerAndDeadlockRetry(t *testing.T) {
 				if !inTx {
 					t.Fatal("expected RecordEndpointFailure UPDATE to run in tx")
 				}
-				if !strings.Contains(query, "UPDATE webhook_endpoints") {
+				if !strings.Contains(query, "UPDATE `webhook_endpoints`") {
 					t.Fatalf("unexpected query: %s", query)
 				}
 				updateCalls++
@@ -400,7 +408,12 @@ func TestEndpointCircuitBreakerAndDeadlockRetry(t *testing.T) {
 		store, _ := New(db)
 
 		badReason := "too many errors" + string([]byte{0xff, 0x00})
-		ep, err := store.RecordEndpointFailure(ctx, "ep-cb", 3, time.Minute, 3, badReason, now)
+		ep, err := store.RecordEndpointFailure(ctx, "ep-cb", core.FailurePolicy{
+			FailureThreshold:     3,
+			Cooldown:             time.Minute,
+			AutoDisableThreshold: 3,
+			DisableReason:        badReason,
+		}, now)
 		if err != nil {
 			t.Fatalf("RecordEndpointFailure: %v", err)
 		}
@@ -427,7 +440,7 @@ func TestEndpointCircuitBreakerAndDeadlockRetry(t *testing.T) {
 		db := newMockSQLDB(t, state)
 		store, _ := New(db)
 
-		_, err := store.RecordEndpointFailure(ctx, "ep-cb", 3, time.Minute, 0, "", now)
+		_, err := store.RecordEndpointFailure(ctx, "ep-cb", core.FailurePolicy{FailureThreshold: 3, Cooldown: time.Minute}, now)
 		if !errors.Is(err, core.ErrDeadlockRetryExhausted) {
 			t.Fatalf("expected ErrDeadlockRetryExhausted, got %v", err)
 		}
@@ -447,7 +460,7 @@ func TestEndpointCircuitBreakerAndDeadlockRetry(t *testing.T) {
 		db := newMockSQLDB(t, state)
 		store, _ := New(db)
 
-		_, err := store.RecordEndpointFailure(ctx, "missing", 3, time.Minute, 0, "", now)
+		_, err := store.RecordEndpointFailure(ctx, "missing", core.FailurePolicy{FailureThreshold: 3, Cooldown: time.Minute}, now)
 		if !errors.Is(err, core.ErrEndpointNotFound) {
 			t.Fatalf("expected ErrEndpointNotFound, got %v", err)
 		}
@@ -489,6 +502,23 @@ func TestEndpointCircuitBreakerAndDeadlockRetry(t *testing.T) {
 		if err := store.RecordEndpointSuccess(ctx, "ep-cb", now); err != nil {
 			t.Fatalf("RecordEndpointSuccess: %v", err)
 		}
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("BeginTx: %v", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		state.mu.Lock()
+		beforeLen := len(state.queries)
+		state.mu.Unlock()
+		if err := store.RecordEndpointSuccess(core.WithTx(ctx, tx), "ep-cb", now); err != nil {
+			t.Fatalf("RecordEndpointSuccess in tx: %v", err)
+		}
+		state.mu.Lock()
+		lastInTx := state.queries[beforeLen].inTx
+		state.mu.Unlock()
+		if !lastInTx {
+			t.Fatal("expected RecordEndpointSuccess to run inside core.WithTx transaction")
+		}
 		if err := store.RecordEndpointSuccess(ctx, "missing", now); !errors.Is(err, core.ErrEndpointNotFound) {
 			t.Fatalf("expected ErrEndpointNotFound, got %v", err)
 		}
@@ -519,6 +549,9 @@ func TestDeliveryStoreLifecycleAndTwoStepPrune(t *testing.T) {
 			case strings.Contains(query, "FOR UPDATE SKIP LOCKED"):
 				if !inTx {
 					t.Fatal("expected ClaimBatch SELECT to run inside tx")
+				}
+				if strings.Contains(query, "WHERE status = 'processing'") {
+					return &mockRows{cols: deliveryCols}, nil
 				}
 				return &mockRows{
 					cols: deliveryCols,
@@ -571,7 +604,7 @@ func TestDeliveryStoreLifecycleAndTwoStepPrune(t *testing.T) {
 			if strings.Contains(query, "WHERE id = ? AND status = 'dead'") && len(args) == 2 && args[1].Value == "not-dead" {
 				return driver.RowsAffected(0), nil
 			}
-			if strings.Contains(query, "DELETE FROM webhook_deliveries WHERE id IN") {
+			if strings.Contains(query, "DELETE FROM `webhook_deliveries` WHERE id IN") {
 				return driver.RowsAffected(2), nil
 			}
 			return driver.RowsAffected(1), nil
@@ -591,7 +624,7 @@ func TestDeliveryStoreLifecycleAndTwoStepPrune(t *testing.T) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if err := ds.Enqueue(core.WithTx(ctx, tx), core.Delivery{
+	if err := ds.InsertDeliveries(core.WithTx(ctx, tx), []core.Delivery{{
 		ID:          "del-1",
 		EndpointID:  "ep-1",
 		EventType:   "order.paid",
@@ -599,11 +632,11 @@ func TestDeliveryStoreLifecycleAndTwoStepPrune(t *testing.T) {
 		Headers:     map[string]string{"X-Test": "1"},
 		AvailableAt: now,
 		CreatedAt:   now,
-	}); err != nil {
-		t.Fatalf("Enqueue: %v", err)
+	}}); err != nil {
+		t.Fatalf("InsertDeliveries: %v", err)
 	}
 	if !state.queries[0].inTx {
-		t.Fatal("expected Enqueue to participate in core.WithTx transaction")
+		t.Fatal("expected InsertDeliveries to participate in core.WithTx transaction")
 	}
 
 	claimed, err := ds.ClaimBatch(ctx, "worker-1", 10, 30*time.Second, now)
@@ -639,6 +672,9 @@ func TestDeliveryStoreLifecycleAndTwoStepPrune(t *testing.T) {
 	if err != nil || len(listed) != 1 {
 		t.Fatalf("ListDeliveries: got %+v err=%v", listed, err)
 	}
+	if _, err := ds.ListDeliveries(ctx, core.DeliveryFilter{Offset: 5}); err != nil {
+		t.Fatalf("ListDeliveries offset-only: %v", err)
+	}
 
 	if err := ds.Replay(ctx, "del-2", now); err != nil {
 		t.Fatalf("Replay: %v", err)
@@ -652,6 +688,12 @@ func TestDeliveryStoreLifecycleAndTwoStepPrune(t *testing.T) {
 	if replayed, err := ds.ReplayDeadByEndpoint(ctx, "", 50, now); err != nil || replayed != 1 {
 		t.Fatalf("ReplayDeadByEndpoint(all) = (%d, %v)", replayed, err)
 	}
+	if replayed, err := ds.ReplayDeadByEndpoint(ctx, "ep-1", 0, now); err != nil || replayed != 1 {
+		t.Fatalf("ReplayDeadByEndpoint(ep-1, unlimited) = (%d, %v)", replayed, err)
+	}
+	if replayed, err := ds.ReplayDeadByEndpoint(ctx, "", -1, now); err != nil || replayed != 1 {
+		t.Fatalf("ReplayDeadByEndpoint(all, unlimited) = (%d, %v)", replayed, err)
+	}
 
 	pruned, err := ds.PruneDeliveries(ctx, now, 100)
 	if err != nil || pruned != 2 {
@@ -659,28 +701,48 @@ func TestDeliveryStoreLifecycleAndTwoStepPrune(t *testing.T) {
 	}
 
 	var (
-		sawClaimUpdate      bool
-		sawDeferredSQL      bool
-		sawDeleteAttempts   bool
-		sawDeleteDeliveries bool
+		sawClaimUpdate        bool
+		sawDeferredSQL        bool
+		sawDeleteAttempts     bool
+		sawDeleteDeliveries   bool
+		sawOffsetOnlyLimitSQL bool
+		sawReplayLimitSQL     int
+		sawReplayUnlimitedSQL int
 	)
 	for _, q := range state.queries {
-		if strings.Contains(q.query, "WHERE id IN (?, ?)") && strings.Contains(q.query, "UPDATE webhook_deliveries") {
+		if strings.Contains(q.query, "WHERE id IN (?, ?)") && strings.Contains(q.query, "UPDATE `webhook_deliveries`") {
 			sawClaimUpdate = true
 		}
 		if strings.Contains(q.query, "CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END") {
 			sawDeferredSQL = true
 		}
-		if strings.Contains(q.query, "DELETE FROM webhook_delivery_attempts WHERE delivery_id IN (?, ?)") {
+		if strings.Contains(q.query, "DELETE FROM `webhook_delivery_attempts` WHERE delivery_id IN (?, ?)") {
 			sawDeleteAttempts = true
 		}
-		if strings.Contains(q.query, "DELETE FROM webhook_deliveries WHERE id IN (?, ?)") {
+		if strings.Contains(q.query, "DELETE FROM `webhook_deliveries` WHERE id IN (?, ?)") {
 			sawDeleteDeliveries = true
+		}
+		if strings.Contains(q.query, "LIMIT 18446744073709551615 OFFSET ?") && len(q.args) == 1 && q.args[0].Value == int64(5) {
+			sawOffsetOnlyLimitSQL = true
+		}
+		if strings.Contains(q.query, "SET status = 'pending'") && strings.Contains(q.query, "ORDER BY created_at ASC, id ASC") {
+			if strings.Contains(q.query, "LIMIT ?") {
+				sawReplayLimitSQL++
+			} else {
+				sawReplayUnlimitedSQL++
+			}
 		}
 	}
 	if !sawClaimUpdate || !sawDeferredSQL || !sawDeleteAttempts || !sawDeleteDeliveries {
 		t.Fatalf("missing expected SQL patterns: claimUpdate=%v deferred=%v delAttempts=%v delDeliveries=%v",
 			sawClaimUpdate, sawDeferredSQL, sawDeleteAttempts, sawDeleteDeliveries)
+	}
+	if !sawOffsetOnlyLimitSQL {
+		t.Fatal("expected ListDeliveries(Limit:0, Offset:5) to emit LIMIT 18446744073709551615 OFFSET ?")
+	}
+	if sawReplayLimitSQL != 2 || sawReplayUnlimitedSQL != 2 {
+		t.Fatalf("expected 2 limited and 2 unlimited ReplayDeadByEndpoint queries, got limited=%d unlimited=%d",
+			sawReplayLimitSQL, sawReplayUnlimitedSQL)
 	}
 }
 
@@ -792,7 +854,7 @@ func TestInboundStoreInsertIgnoreFirstReclaimAndDeadlockRetry(t *testing.T) {
 				if strings.Contains(norm, "INSERT IGNORE INTO") {
 					return driver.RowsAffected(0), nil
 				}
-				if strings.Contains(norm, "DELETE FROM webhook_inbound_events WHERE source = ? AND event_id = ? AND expires_at <= ?") {
+				if strings.Contains(norm, "DELETE FROM `webhook_inbound_events` WHERE source = ? AND event_id = ? AND expires_at <= ?") {
 					return driver.RowsAffected(0), nil
 				}
 				return nil, errors.New("unexpected query")
@@ -824,7 +886,7 @@ func TestInboundStoreInsertIgnoreFirstReclaimAndDeadlockRetry(t *testing.T) {
 					}
 					return driver.RowsAffected(1), nil
 				}
-				if strings.Contains(query, "DELETE FROM webhook_inbound_events") {
+				if strings.Contains(query, "DELETE FROM `webhook_inbound_events`") {
 					return driver.RowsAffected(1), nil
 				}
 				return nil, errors.New("unexpected query")
@@ -847,16 +909,24 @@ func TestInboundStoreInsertIgnoreFirstReclaimAndDeadlockRetry(t *testing.T) {
 		}
 	})
 
-	t.Run("external tx runs single INSERT IGNORE only and never deletes or retries 1213", func(t *testing.T) {
+	t.Run("external tx reclaims expired marker inside caller tx without deadlock retry", func(t *testing.T) {
+		insertCalls := 0
 		state := &mockDBState{
 			execFn: func(query string, _ []driver.NamedValue, inTx bool) (driver.Result, error) {
 				if !inTx {
 					t.Fatal("expected exec inside caller tx")
 				}
-				if !strings.Contains(query, "INSERT IGNORE INTO") {
-					t.Fatalf("expected only INSERT IGNORE in caller tx, got: %s", query)
+				if strings.Contains(query, "INSERT IGNORE INTO") {
+					insertCalls++
+					if insertCalls == 1 {
+						return driver.RowsAffected(0), nil
+					}
+					return driver.RowsAffected(1), nil
 				}
-				return driver.RowsAffected(0), nil
+				if strings.Contains(query, "DELETE FROM `webhook_inbound_events`") {
+					return driver.RowsAffected(1), nil
+				}
+				return nil, errors.New("unexpected query")
 			},
 		}
 		db := newMockSQLDB(t, state)
@@ -869,11 +939,11 @@ func TestInboundStoreInsertIgnoreFirstReclaimAndDeadlockRetry(t *testing.T) {
 		defer func() { _ = tx.Rollback() }()
 
 		ok, err := store.RecordIfAbsent(core.WithTx(ctx, tx), "stripe", "evt_tx", now, now.Add(time.Hour))
-		if err != nil || ok {
-			t.Fatalf("RecordIfAbsent in tx = (%v, %v), want (false, nil)", ok, err)
+		if err != nil || !ok {
+			t.Fatalf("RecordIfAbsent in tx = (%v, %v), want (true, nil)", ok, err)
 		}
-		if len(state.queries) != 1 {
-			t.Fatalf("expected exactly 1 query in caller tx, got %d", len(state.queries))
+		if len(state.queries) != 3 {
+			t.Fatalf("expected 3 queries (INSERT IGNORE, DELETE, INSERT IGNORE) in caller tx, got %d", len(state.queries))
 		}
 	})
 
@@ -934,7 +1004,10 @@ func TestInboundStoreInsertIgnoreFirstReclaimAndDeadlockRetry(t *testing.T) {
 		state := &mockDBState{
 			execFn: func(query string, _ []driver.NamedValue, _ bool) (driver.Result, error) {
 				norm := strings.Join(strings.Fields(query), " ")
-				if !strings.Contains(norm, "DELETE FROM webhook_inbound_events WHERE expires_at < ?") {
+				if strings.Contains(norm, "DELETE FROM `webhook_inbound_events` WHERE source = ? AND event_id = ?") {
+					return driver.RowsAffected(1), nil
+				}
+				if !strings.Contains(norm, "DELETE FROM `webhook_inbound_events` WHERE expires_at < ?") {
 					t.Fatalf("unexpected PruneInbound query: %s", query)
 				}
 				return driver.RowsAffected(4), nil
@@ -947,5 +1020,17 @@ func TestInboundStoreInsertIgnoreFirstReclaimAndDeadlockRetry(t *testing.T) {
 		if err != nil || deleted != 4 {
 			t.Fatalf("PruneInbound = (%d, %v), want (4, nil)", deleted, err)
 		}
+		if err := store.DeleteInbound(ctx, "stripe", "evt_1"); err != nil {
+			t.Fatalf("DeleteInbound: %v", err)
+		}
 	})
+	if !isDeadlockError(errors.New("Error 1213 (40001): Deadlock")) || !isDeadlockError(errors.New("SQLSTATE 40001")) {
+		t.Fatal("expected Error 1213 and SQLSTATE 40001 to match isDeadlockError")
+	}
+	if isDeadlockError(errors.New("duplicate key value 1213")) {
+		t.Fatal("did not expect bare '1213' substring to match isDeadlockError")
+	}
+	if stmts := splitStatements("-- c;\n# h;\nCREATE TABLE `t` (x TEXT DEFAULT 'a;b\\'c'); /* b; */ CREATE TABLE `u` (y INT);"); len(stmts) != 2 {
+		t.Fatalf("expected 2 statements from MySQL splitStatements, got %d: %#v", len(stmts), stmts)
+	}
 }

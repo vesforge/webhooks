@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
+	"strings"
 	"time"
 
 	"github.com/vesforge/webhooks/core"
@@ -121,6 +121,166 @@ func (e *EndpointStore) GetEndpoint(ctx context.Context, id string) (core.Endpoi
 	return ep, nil
 }
 
+// UpdateEndpoint updates mutable configuration fields (URL, EventTypes, Metadata, UpdatedAt) of an existing endpoint.
+func (e *EndpointStore) UpdateEndpoint(ctx context.Context, ep core.Endpoint) error {
+	if ep.ID == "" {
+		return core.ErrEmptyEndpointID
+	}
+	if ep.URL == "" {
+		return core.ErrEmptyURL
+	}
+	updatedAt := ep.UpdatedAt
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC()
+	} else {
+		updatedAt = updatedAt.UTC()
+	}
+
+	eventTypesJSON, err := marshalStringSlice(ep.EventTypes)
+	if err != nil {
+		return fmt.Errorf("mysql: marshal event types: %w", err)
+	}
+	metadataJSON, err := marshalStringMap(ep.Metadata)
+	if err != nil {
+		return fmt.Errorf("mysql: marshal metadata: %w", err)
+	}
+
+	query := fmt.Sprintf(`
+		UPDATE %s
+		SET url = ?,
+		    event_types = ?,
+		    metadata = ?,
+		    updated_at = ?
+		WHERE id = ?
+	`, e.store.tableName("webhook_endpoints"))
+
+	res, err := e.store.txOrDB(ctx).ExecContext(ctx, query, ep.URL, eventTypesJSON, metadataJSON, updatedAt, ep.ID)
+	if err != nil {
+		return fmt.Errorf("mysql: update endpoint: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("mysql: update endpoint rows affected: %w", err)
+	}
+	if affected == 0 {
+		exists, checkErr := e.endpointExists(ctx, ep.ID)
+		if checkErr != nil {
+			return checkErr
+		}
+		if !exists {
+			return core.ErrEndpointNotFound
+		}
+	}
+	return nil
+}
+
+// RotateEndpointSecret promotes the current secret to previous_secret with previousExpiresAt
+// and installs newSecret as the active secret atomically.
+func (e *EndpointStore) RotateEndpointSecret(ctx context.Context, id, newSecret string, previousExpiresAt, now time.Time) (core.Endpoint, error) {
+	if id == "" {
+		return core.Endpoint{}, core.ErrEmptyEndpointID
+	}
+	if newSecret == "" {
+		return core.Endpoint{}, core.ErrEmptySecret
+	}
+	updatedAt := now
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC()
+	} else {
+		updatedAt = updatedAt.UTC()
+	}
+	var prevExp *time.Time
+	if !previousExpiresAt.IsZero() {
+		t := previousExpiresAt.UTC()
+		prevExp = &t
+	}
+
+	table := e.store.tableName("webhook_endpoints")
+	selectQuery := fmt.Sprintf(`
+		SELECT id, url, secret, previous_secret, previous_secret_expires_at,
+		       event_types, status, consecutive_failures, circuit_state, circuit_open_until,
+		       disabled_at, disabled_reason, metadata, created_at, updated_at
+		FROM %s
+		WHERE id = ?
+		FOR UPDATE
+	`, table)
+	updateQuery := fmt.Sprintf(`
+		UPDATE %s
+		SET previous_secret = ?,
+		    previous_secret_expires_at = ?,
+		    secret = ?,
+		    updated_at = ?
+		WHERE id = ?
+	`, table)
+
+	var updated core.Endpoint
+	run := func(exec core.DBTX) error {
+		ep, err := scanEndpoint(exec.QueryRowContext(ctx, selectQuery, id))
+		if errors.Is(err, sql.ErrNoRows) {
+			return core.ErrEndpointNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("mysql: lock endpoint for secret rotation: %w", err)
+		}
+		ep.PreviousSecret = ep.Secret
+		ep.PreviousSecretExpiresAt = prevExp
+		ep.Secret = newSecret
+		ep.UpdatedAt = updatedAt
+		if _, err := exec.ExecContext(ctx, updateQuery, ep.PreviousSecret, nullableTime(prevExp), newSecret, updatedAt, id); err != nil {
+			return fmt.Errorf("mysql: rotate endpoint secret: %w", err)
+		}
+		updated = ep
+		return nil
+	}
+
+	if tx := e.store.txOrNil(ctx); tx != nil {
+		if err := run(tx); err != nil {
+			return core.Endpoint{}, err
+		}
+		return updated, nil
+	}
+
+	err := e.store.retryDeadlock(ctx, func() error {
+		tx, err := e.store.db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("mysql: begin rotate secret tx: %w", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		if err := run(tx); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("mysql: commit rotate secret tx: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return core.Endpoint{}, err
+	}
+	return updated, nil
+}
+
+// DeleteEndpoint deletes an endpoint by ID, returning core.ErrEndpointNotFound if missing.
+func (e *EndpointStore) DeleteEndpoint(ctx context.Context, id string) error {
+	if id == "" {
+		return core.ErrEmptyEndpointID
+	}
+
+	query := fmt.Sprintf(`DELETE FROM %s WHERE id = ?`, e.store.tableName("webhook_endpoints"))
+	res, err := e.store.txOrDB(ctx).ExecContext(ctx, query, id)
+	if err != nil {
+		return fmt.Errorf("mysql: delete endpoint: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("mysql: delete endpoint rows affected: %w", err)
+	}
+	if affected == 0 {
+		return core.ErrEndpointNotFound
+	}
+	return nil
+}
+
 // ListEndpointsForEvent returns active endpoints subscribed to eventType (or all events) sorted by ID.
 func (e *EndpointStore) ListEndpointsForEvent(ctx context.Context, eventType string) ([]core.Endpoint, error) {
 	query := fmt.Sprintf(`
@@ -129,10 +289,11 @@ func (e *EndpointStore) ListEndpointsForEvent(ctx context.Context, eventType str
 		       disabled_at, disabled_reason, metadata, created_at, updated_at
 		FROM %s
 		WHERE status = 'active'
+		  AND (JSON_LENGTH(event_types) = 0 OR JSON_CONTAINS(event_types, JSON_QUOTE(?)))
 		ORDER BY id ASC
 	`, e.store.tableName("webhook_endpoints"))
 
-	rows, err := e.store.txOrDB(ctx).QueryContext(ctx, query)
+	rows, err := e.store.txOrDB(ctx).QueryContext(ctx, query, eventType)
 	if err != nil {
 		return nil, fmt.Errorf("mysql: list endpoints for event: %w", err)
 	}
@@ -144,9 +305,7 @@ func (e *EndpointStore) ListEndpointsForEvent(ctx context.Context, eventType str
 		if err != nil {
 			return nil, fmt.Errorf("mysql: scan endpoint: %w", err)
 		}
-		if len(ep.EventTypes) == 0 || slices.Contains(ep.EventTypes, eventType) {
-			matched = append(matched, ep)
-		}
+		matched = append(matched, ep)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("mysql: iterate endpoints: %w", err)
@@ -156,32 +315,44 @@ func (e *EndpointStore) ListEndpointsForEvent(ctx context.Context, eventType str
 
 // ListEndpoints returns endpoints matching filter ordered by ID.
 func (e *EndpointStore) ListEndpoints(ctx context.Context, filter core.EndpointFilter) ([]core.Endpoint, error) {
-	table := e.store.tableName("webhook_endpoints")
 	var (
-		query string
-		args  []any
+		clauses []string
+		args    []any
 	)
 	if filter.Status != "" {
-		query = fmt.Sprintf(`
-			SELECT id, url, secret, previous_secret, previous_secret_expires_at,
-			       event_types, status, consecutive_failures, circuit_state, circuit_open_until,
-			       disabled_at, disabled_reason, metadata, created_at, updated_at
-			FROM %s
-			WHERE status = ?
-			ORDER BY id ASC
-		`, table)
+		clauses = append(clauses, "status = ?")
 		args = append(args, string(filter.Status))
-	} else {
-		query = fmt.Sprintf(`
-			SELECT id, url, secret, previous_secret, previous_secret_expires_at,
-			       event_types, status, consecutive_failures, circuit_state, circuit_open_until,
-			       disabled_at, disabled_reason, metadata, created_at, updated_at
-			FROM %s
-			ORDER BY id ASC
-		`, table)
+	}
+	if filter.EventType != "" {
+		clauses = append(clauses, "(JSON_LENGTH(event_types) = 0 OR JSON_CONTAINS(event_types, JSON_QUOTE(?)))")
+		args = append(args, filter.EventType)
 	}
 
-	rows, err := e.store.txOrDB(ctx).QueryContext(ctx, query, args...)
+	var b strings.Builder
+	fmt.Fprintf(&b, `
+		SELECT id, url, secret, previous_secret, previous_secret_expires_at,
+		       event_types, status, consecutive_failures, circuit_state, circuit_open_until,
+		       disabled_at, disabled_reason, metadata, created_at, updated_at
+		FROM %s
+	`, e.store.tableName("webhook_endpoints"))
+	if len(clauses) > 0 {
+		b.WriteString(" WHERE ")
+		b.WriteString(strings.Join(clauses, " AND "))
+	}
+	b.WriteString(" ORDER BY id ASC")
+	if filter.Limit > 0 {
+		b.WriteString(" LIMIT ?")
+		args = append(args, filter.Limit)
+		if filter.Offset > 0 {
+			b.WriteString(" OFFSET ?")
+			args = append(args, filter.Offset)
+		}
+	} else if filter.Offset > 0 {
+		b.WriteString(" LIMIT 18446744073709551615 OFFSET ?")
+		args = append(args, filter.Offset)
+	}
+
+	rows, err := e.store.txOrDB(ctx).QueryContext(ctx, b.String(), args...)
 	if err != nil {
 		return nil, fmt.Errorf("mysql: list endpoints: %w", err)
 	}
@@ -193,23 +364,10 @@ func (e *EndpointStore) ListEndpoints(ctx context.Context, filter core.EndpointF
 		if err != nil {
 			return nil, fmt.Errorf("mysql: scan endpoint: %w", err)
 		}
-		if filter.EventType != "" && len(ep.EventTypes) > 0 && !slices.Contains(ep.EventTypes, filter.EventType) {
-			continue
-		}
 		matched = append(matched, ep)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("mysql: iterate endpoints: %w", err)
-	}
-
-	if filter.Offset > 0 {
-		if filter.Offset >= len(matched) {
-			return nil, nil
-		}
-		matched = matched[filter.Offset:]
-	}
-	if filter.Limit > 0 && filter.Limit < len(matched) {
-		matched = matched[:filter.Limit]
 	}
 	return matched, nil
 }
@@ -229,7 +387,7 @@ func (e *EndpointStore) RecordEndpointSuccess(ctx context.Context, id string, no
 		WHERE id = ?
 	`, table)
 
-	res, err := e.store.db.ExecContext(ctx, query, now.UTC(), id)
+	res, err := e.store.txOrDB(ctx).ExecContext(ctx, query, now.UTC(), id)
 	if err != nil {
 		return fmt.Errorf("mysql: record endpoint success: %w", err)
 	}
@@ -249,8 +407,9 @@ func (e *EndpointStore) RecordEndpointSuccess(ctx context.Context, id string, no
 	return nil
 }
 
-// RecordEndpointFailure atomically increments consecutive failures and applies circuit-open / auto-disable thresholds.
-func (e *EndpointStore) RecordEndpointFailure(ctx context.Context, id string, failureThreshold int, cooldown time.Duration, autoDisableThreshold int, reason string, now time.Time) (core.Endpoint, error) {
+// RecordEndpointFailure atomically increments consecutive failures and applies policy.
+// A failure in half_open state always re-opens the circuit when policy.FailureThreshold > 0.
+func (e *EndpointStore) RecordEndpointFailure(ctx context.Context, id string, policy core.FailurePolicy, now time.Time) (core.Endpoint, error) {
 	if id == "" {
 		return core.Endpoint{}, core.ErrEmptyEndpointID
 	}
@@ -276,12 +435,7 @@ func (e *EndpointStore) RecordEndpointFailure(ctx context.Context, id string, fa
 		WHERE id = ?
 	`, table)
 
-	policy := core.FailurePolicy{
-		FailureThreshold:     failureThreshold,
-		Cooldown:             cooldown,
-		AutoDisableThreshold: autoDisableThreshold,
-		DisableReason:        core.SanitizeUTF8(reason, 4096),
-	}
+	policy.DisableReason = core.SanitizeUTF8(policy.DisableReason, 4096)
 
 	var updated core.Endpoint
 	err := e.store.retryDeadlock(ctx, func() error {
@@ -372,7 +526,7 @@ func (e *EndpointStore) EnableEndpoint(ctx context.Context, id string, now time.
 		WHERE id = ?
 	`, e.store.tableName("webhook_endpoints"))
 
-	res, err := e.store.db.ExecContext(ctx, query, now.UTC(), id)
+	res, err := e.store.txOrDB(ctx).ExecContext(ctx, query, now.UTC(), id)
 	if err != nil {
 		return fmt.Errorf("mysql: enable endpoint: %w", err)
 	}
@@ -408,7 +562,7 @@ func (e *EndpointStore) DisableEndpoint(ctx context.Context, id, reason string, 
 		WHERE id = ?
 	`, e.store.tableName("webhook_endpoints"))
 
-	res, err := e.store.db.ExecContext(ctx, query, nowUTC, safeReason, nowUTC, id)
+	res, err := e.store.txOrDB(ctx).ExecContext(ctx, query, nowUTC, safeReason, nowUTC, id)
 	if err != nil {
 		return fmt.Errorf("mysql: disable endpoint: %w", err)
 	}
@@ -431,7 +585,7 @@ func (e *EndpointStore) DisableEndpoint(ctx context.Context, id, reason string, 
 func (e *EndpointStore) endpointExists(ctx context.Context, id string) (bool, error) {
 	query := fmt.Sprintf(`SELECT 1 FROM %s WHERE id = ? LIMIT 1`, e.store.tableName("webhook_endpoints"))
 	var dummy int
-	err := e.store.db.QueryRowContext(ctx, query, id).Scan(&dummy)
+	err := e.store.txOrDB(ctx).QueryRowContext(ctx, query, id).Scan(&dummy)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}

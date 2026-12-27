@@ -77,7 +77,7 @@ func New(db *sql.DB, opts ...Option) (*Store, error) {
 	if err := core.ValidateSQLIdentifier(s.schema); err != nil {
 		return nil, err
 	}
-	if err := core.ValidateSQLIdentifier(s.tablePrefix); err != nil {
+	if err := core.ValidateTablePrefix(s.tablePrefix); err != nil {
 		return nil, err
 	}
 	return s, nil
@@ -113,12 +113,27 @@ func (s *Store) GetEndpoint(ctx context.Context, id string) (core.Endpoint, erro
 	return s.Endpoints().GetEndpoint(ctx, id)
 }
 
+// UpdateEndpoint implements core.EndpointStore.
+func (s *Store) UpdateEndpoint(ctx context.Context, ep core.Endpoint) error {
+	return s.Endpoints().UpdateEndpoint(ctx, ep)
+}
+
+// RotateEndpointSecret implements core.EndpointStore.
+func (s *Store) RotateEndpointSecret(ctx context.Context, id, newSecret string, previousExpiresAt, now time.Time) (core.Endpoint, error) {
+	return s.Endpoints().RotateEndpointSecret(ctx, id, newSecret, previousExpiresAt, now)
+}
+
+// DeleteEndpoint implements core.EndpointStore.
+func (s *Store) DeleteEndpoint(ctx context.Context, id string) error {
+	return s.Endpoints().DeleteEndpoint(ctx, id)
+}
+
 // ListEndpointsForEvent implements core.EndpointStore.
 func (s *Store) ListEndpointsForEvent(ctx context.Context, eventType string) ([]core.Endpoint, error) {
 	return s.Endpoints().ListEndpointsForEvent(ctx, eventType)
 }
 
-// ListEndpoints delegates to Endpoints().ListEndpoints.
+// ListEndpoints implements core.EndpointStore.
 func (s *Store) ListEndpoints(ctx context.Context, filter core.EndpointFilter) ([]core.Endpoint, error) {
 	return s.Endpoints().ListEndpoints(ctx, filter)
 }
@@ -129,8 +144,8 @@ func (s *Store) RecordEndpointSuccess(ctx context.Context, id string, now time.T
 }
 
 // RecordEndpointFailure implements core.EndpointStore.
-func (s *Store) RecordEndpointFailure(ctx context.Context, id string, failureThreshold int, cooldown time.Duration, autoDisableThreshold int, reason string, now time.Time) (core.Endpoint, error) {
-	return s.Endpoints().RecordEndpointFailure(ctx, id, failureThreshold, cooldown, autoDisableThreshold, reason, now)
+func (s *Store) RecordEndpointFailure(ctx context.Context, id string, policy core.FailurePolicy, now time.Time) (core.Endpoint, error) {
+	return s.Endpoints().RecordEndpointFailure(ctx, id, policy, now)
 }
 
 // TryAcquireHalfOpenProbe implements core.EndpointStore.
@@ -218,15 +233,21 @@ func (s *Store) RecordIfAbsent(ctx context.Context, source, eventID string, rece
 	return s.Inbound().RecordIfAbsent(ctx, source, eventID, receivedAt, expiresAt)
 }
 
+// DeleteInbound implements core.InboundStore.
+func (s *Store) DeleteInbound(ctx context.Context, source, eventID string) error {
+	return s.Inbound().DeleteInbound(ctx, source, eventID)
+}
+
 // PruneInbound implements core.InboundStore.
 func (s *Store) PruneInbound(ctx context.Context, expiredBefore time.Time, limit int) (int64, error) {
 	return s.Inbound().PruneInbound(ctx, expiredBefore, limit)
 }
 
-// Migrate executes the embedded PostgreSQL schema migrations.
+// Migrate executes the embedded PostgreSQL schema migrations statement-by-statement.
 func (s *Store) Migrate(ctx context.Context) error {
 	if s.schema != "" {
-		if _, err := s.db.ExecContext(ctx, fmt.Sprintf("CREATE SCHEMA IF NOT EXISTS %s", s.schema)); err != nil {
+		quotedSchema := quoteIdent(s.schema)
+		if _, err := s.db.ExecContext(ctx, fmt.Sprintf("CREATE SCHEMA IF NOT EXISTS %s", quotedSchema)); err != nil {
 			return fmt.Errorf("postgres: create schema %s: %w", s.schema, err)
 		}
 	}
@@ -243,9 +264,11 @@ func (s *Store) Migrate(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("postgres: read migration %s: %w", entry.Name(), err)
 		}
-		stmt := s.rewriteSQL(string(raw))
-		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("postgres: apply migration %s: %w", entry.Name(), err)
+		sqlText := s.rewriteSQL(string(raw))
+		for _, stmt := range splitStatements(sqlText) {
+			if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+				return fmt.Errorf("postgres: apply migration %s: %w", entry.Name(), err)
+			}
 		}
 	}
 	return nil
@@ -270,19 +293,20 @@ func (s *Store) normalizedPrefix() string {
 	return s.tablePrefix + "_"
 }
 
+func quoteIdent(ident string) string {
+	return `"` + strings.ReplaceAll(ident, `"`, `""`) + `"`
+}
+
 func (s *Store) tableName(base string) string {
-	name := s.normalizedPrefix() + base
+	name := quoteIdent(s.normalizedPrefix() + base)
 	if s.schema != "" {
-		return s.schema + "." + name
+		return quoteIdent(s.schema) + "." + name
 	}
 	return name
 }
 
 func (s *Store) rewriteSQL(sqlText string) string {
 	prefix := s.normalizedPrefix()
-	if s.schema == "" && prefix == "" {
-		return sqlText
-	}
 
 	replacer := strings.NewReplacer(
 		"ON webhook_endpoints ", "ON "+s.tableName("webhook_endpoints")+" ",
@@ -293,10 +317,155 @@ func (s *Store) rewriteSQL(sqlText string) string {
 		"EXISTS webhook_deliveries ", "EXISTS "+s.tableName("webhook_deliveries")+" ",
 		"EXISTS webhook_delivery_attempts ", "EXISTS "+s.tableName("webhook_delivery_attempts")+" ",
 		"EXISTS webhook_inbound_events ", "EXISTS "+s.tableName("webhook_inbound_events")+" ",
-		"idx_webhook_endpoints_", prefix+"idx_webhook_endpoints_",
-		"idx_webhook_deliveries_", prefix+"idx_webhook_deliveries_",
-		"idx_webhook_delivery_attempts_", prefix+"idx_webhook_delivery_attempts_",
-		"idx_webhook_inbound_events_", prefix+"idx_webhook_inbound_events_",
 	)
-	return replacer.Replace(sqlText)
+	out := replacer.Replace(sqlText)
+	return rewriteQuotedIndexNames(out, prefix)
+}
+
+func rewriteQuotedIndexNames(sqlText, prefix string) string {
+	const needle = "idx_webhook_"
+	var b strings.Builder
+	b.Grow(len(sqlText) + 64)
+	i := 0
+	for i < len(sqlText) {
+		pos := strings.Index(sqlText[i:], needle)
+		if pos < 0 {
+			b.WriteString(sqlText[i:])
+			break
+		}
+		start := i + pos
+		b.WriteString(sqlText[i:start])
+		end := start
+		for end < len(sqlText) {
+			ch := sqlText[end]
+			isIdent := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'
+			if !isIdent {
+				break
+			}
+			end++
+		}
+		b.WriteString(quoteIdent(prefix + sqlText[start:end]))
+		i = end
+	}
+	return b.String()
+}
+
+// splitStatements splits SQL text on top-level semicolons while respecting
+// line comments (--), block comments (/* */), single/double-quoted literals,
+// and PostgreSQL dollar-quoted strings ($tag$...$tag$).
+func splitStatements(sqlText string) []string {
+	var (
+		out   []string
+		start int
+		n     = len(sqlText)
+	)
+	flush := func(end int) {
+		trimmed := strings.TrimSpace(sqlText[start:end])
+		if trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+
+	for i := 0; i < n; {
+		ch := sqlText[i]
+		// Line comment: -- ...\n
+		if ch == '-' && i+1 < n && sqlText[i+1] == '-' {
+			i += 2
+			for i < n && sqlText[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		// Block comment: /* ... */
+		if ch == '/' && i+1 < n && sqlText[i+1] == '*' {
+			i += 2
+			for i+1 < n && (sqlText[i] != '*' || sqlText[i+1] != '/') {
+				i++
+			}
+			if i+1 < n {
+				i += 2
+			} else {
+				i = n
+			}
+			continue
+		}
+		// Single-quoted literal ('...' with '' escape)
+		if ch == '\'' {
+			i++
+			for i < n {
+				if sqlText[i] == '\'' {
+					if i+1 < n && sqlText[i+1] == '\'' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		// Double-quoted identifier ("..." with "" escape)
+		if ch == '"' {
+			i++
+			for i < n {
+				if sqlText[i] == '"' {
+					if i+1 < n && sqlText[i+1] == '"' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		// Dollar-quoted string ($tag$...$tag$)
+		if ch == '$' {
+			if tag, ok := matchDollarTag(sqlText[i:]); ok {
+				closeIdx := strings.Index(sqlText[i+len(tag):], tag)
+				if closeIdx >= 0 {
+					i += len(tag) + closeIdx + len(tag)
+					continue
+				}
+				i = n
+				continue
+			}
+		}
+		if ch == ';' {
+			flush(i)
+			i++
+			start = i
+			continue
+		}
+		i++
+	}
+	if start < n {
+		flush(n)
+	}
+	return out
+}
+
+func matchDollarTag(s string) (string, bool) {
+	if len(s) < 2 || s[0] != '$' {
+		return "", false
+	}
+	if s[1] == '$' {
+		return "$$", true
+	}
+	if (s[1] < 'a' || s[1] > 'z') && (s[1] < 'A' || s[1] > 'Z') && s[1] != '_' {
+		return "", false
+	}
+	for i := 2; i < len(s); i++ {
+		ch := s[i]
+		if ch == '$' {
+			return s[:i+1], true
+		}
+		isIdent := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'
+		if !isIdent {
+			return "", false
+		}
+	}
+	return "", false
 }

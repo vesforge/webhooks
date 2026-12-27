@@ -120,9 +120,9 @@ func TestEnqueue(t *testing.T) {
 		t.Fatalf("fanout ids = %d, want 2", len(ids))
 	}
 	for _, id := range ids {
-		d, ok := store.GetDelivery(id)
-		if !ok {
-			t.Fatalf("missing delivery %s", id)
+		d, err := store.GetDelivery(ctx, id)
+		if err != nil {
+			t.Fatalf("missing delivery %s: %v", id, err)
 		}
 		if d.MaxAttempts != 7 {
 			t.Fatalf("MaxAttempts = %d, want 7", d.MaxAttempts)
@@ -208,9 +208,9 @@ func TestDispatcher_SuccessSignatureAndHeaderOverwrite(t *testing.T) {
 		t.Fatalf("PollOnce processed = %d, want 1", n)
 	}
 
-	deliv, ok := store.GetDelivery(ids[0])
-	if !ok || deliv.Status != core.DeliveryDelivered {
-		t.Fatalf("delivery = %+v (ok=%v), want delivered", deliv, ok)
+	deliv, err := store.GetDelivery(ctx, ids[0])
+	if err != nil || deliv.Status != core.DeliveryDelivered {
+		t.Fatalf("delivery = %+v (err=%v), want delivered", deliv, err)
 	}
 	if gotHeaders.Get("X-Custom") != "val" {
 		t.Fatalf("X-Custom = %q, want val", gotHeaders.Get("X-Custom"))
@@ -286,7 +286,7 @@ func TestDispatcher_URLValidationWithCustomClient_And_SSRFBlock(t *testing.T) {
 	if customCalled {
 		t.Fatalf("custom HTTP client must not be called when ValidateTargetURL rejects http://")
 	}
-	deliv, _ := store.GetDelivery(ids[0])
+	deliv, _ := store.GetDelivery(ctx, ids[0])
 	if deliv.Status != core.DeliveryDead || !strings.Contains(deliv.LastError, "https") {
 		t.Fatalf("delivery = %+v, want dead due to https requirement", deliv)
 	}
@@ -303,7 +303,7 @@ func TestDispatcher_URLValidationWithCustomClient_And_SSRFBlock(t *testing.T) {
 	if serverHits.Load() != 0 {
 		t.Fatalf("server hit %d times, want 0", serverHits.Load())
 	}
-	deliv2, _ := store.GetDelivery(ids2[0])
+	deliv2, _ := store.GetDelivery(ctx, ids2[0])
 	if deliv2.Status != core.DeliveryDead || !strings.Contains(deliv2.LastError, ErrSSRFBlocked.Error()) {
 		t.Fatalf("delivery2 = %+v, want dead with ErrSSRFBlocked", deliv2)
 	}
@@ -348,7 +348,7 @@ func TestDispatcher_RedirectsResponseCapAndSanitization(t *testing.T) {
 	if redirTargetHits.Load() != 0 {
 		t.Fatalf("redirect target was followed")
 	}
-	redirDeliv, _ := store.GetDelivery(redirIDs[0])
+	redirDeliv, _ := store.GetDelivery(ctx, redirIDs[0])
 	if redirDeliv.Status != core.DeliveryDead {
 		t.Fatalf("redirect delivery status = %s, want dead", redirDeliv.Status)
 	}
@@ -357,7 +357,7 @@ func TestDispatcher_RedirectsResponseCapAndSanitization(t *testing.T) {
 		t.Fatalf("redirect attempts = %+v", redirAttempts)
 	}
 
-	hugeDeliv, _ := store.GetDelivery(hugeIDs[0])
+	hugeDeliv, _ := store.GetDelivery(ctx, hugeIDs[0])
 	if hugeDeliv.Status != core.DeliveryDelivered {
 		t.Fatalf("huge delivery status = %s, want delivered", hugeDeliv.Status)
 	}
@@ -401,7 +401,7 @@ func TestDispatcher_BackoffJitterAndDLQ(t *testing.T) {
 
 	// Attempt 1
 	_, _ = d.PollOnce(ctx)
-	d1, _ := store.GetDelivery(ids[0])
+	d1, _ := store.GetDelivery(ctx, ids[0])
 	if d1.Status != core.DeliveryPending || d1.Attempts != 1 {
 		t.Fatalf("after attempt 1: %+v", d1)
 	}
@@ -414,7 +414,7 @@ func TestDispatcher_BackoffJitterAndDLQ(t *testing.T) {
 	clk.Advance(delay1)
 	t2 := clk.Now()
 	_, _ = d.PollOnce(ctx)
-	d2, _ := store.GetDelivery(ids[0])
+	d2, _ := store.GetDelivery(ctx, ids[0])
 	if d2.Status != core.DeliveryPending || d2.Attempts != 2 {
 		t.Fatalf("after attempt 2: %+v", d2)
 	}
@@ -426,7 +426,7 @@ func TestDispatcher_BackoffJitterAndDLQ(t *testing.T) {
 	// Attempt 3 -> DLQ
 	clk.Advance(delay2)
 	_, _ = d.PollOnce(ctx)
-	d3, _ := store.GetDelivery(ids[0])
+	d3, _ := store.GetDelivery(ctx, ids[0])
 	if d3.Status != core.DeliveryDead || d3.Attempts != 3 {
 		t.Fatalf("after attempt 3: %+v, want dead with 3 attempts", d3)
 	}
@@ -493,7 +493,7 @@ func TestDispatcher_CircuitBreakerCooldownHalfOpenAndRecovery(t *testing.T) {
 	if hits.Load() != hitsBefore {
 		t.Fatalf("expected 0 HTTP hits while circuit open, got %d", hits.Load()-hitsBefore)
 	}
-	d3, _ := store.GetDelivery(allIDs[2])
+	d3, _ := store.GetDelivery(ctx, allIDs[2])
 	if d3.Status != core.DeliveryPending || d3.Attempts != 0 {
 		t.Fatalf("deferred delivery = %+v, want pending with 0 attempts", d3)
 	}
@@ -521,7 +521,7 @@ func TestDispatcher_CircuitBreakerCooldownHalfOpenAndRecovery(t *testing.T) {
 		t.Fatalf("after recovery: %+v, want closed with 0 failures", ep)
 	}
 	for _, id := range allIDs {
-		deliv, _ := store.GetDelivery(id)
+		deliv, _ := store.GetDelivery(ctx, id)
 		if deliv.Status != core.DeliveryDelivered {
 			t.Fatalf("delivery %s = %+v, want delivered", id, deliv)
 		}
@@ -563,7 +563,7 @@ func TestDispatcher_HalfOpenSingleProbeContention(t *testing.T) {
 	if hits.Load() != 0 {
 		t.Fatalf("expected 0 hits while another worker holds half-open probe")
 	}
-	deliv, _ := store.GetDelivery(ids[0])
+	deliv, _ := store.GetDelivery(ctx, ids[0])
 	if deliv.Status != core.DeliveryPending || deliv.Attempts != 0 {
 		t.Fatalf("deliv = %+v, want pending with 0 attempts", deliv)
 	}
@@ -659,6 +659,7 @@ func TestDispatcher_HalfOpenExpiredProbeLeaseRecovers(t *testing.T) {
 		store,
 		WithClock(clk),
 		WithLeaseDuration(probeLease),
+		WithJitterFraction(0),
 		WithAllowHTTP(true),
 		WithAllowLoopbackForTesting(true),
 	)
@@ -692,7 +693,7 @@ func TestDispatcher_HalfOpenExpiredProbeLeaseRecovers(t *testing.T) {
 	if ep.CircuitState != core.CircuitClosed || ep.ConsecutiveFailures != 0 {
 		t.Fatalf("endpoint = %+v, want closed with 0 consecutive failures", ep)
 	}
-	deliv, _ := store.GetDelivery(ids[0])
+	deliv, _ := store.GetDelivery(ctx, ids[0])
 	if deliv.Status != core.DeliveryDelivered {
 		t.Fatalf("delivery = %+v, want delivered", deliv)
 	}
@@ -744,7 +745,7 @@ func TestDispatcher_AutoDisable(t *testing.T) {
 		t.Fatalf("disabled endpoint should not receive HTTP request")
 	}
 	for _, id := range []string{id1[0], id2[0]} {
-		deliv, _ := store.GetDelivery(id)
+		deliv, _ := store.GetDelivery(ctx, id)
 		if deliv.Status != core.DeliveryDead || deliv.LastError != "endpoint disabled" {
 			t.Fatalf("delivery %s = %+v, want dead due to endpoint disabled", id, deliv)
 		}
@@ -800,23 +801,231 @@ func TestDispatcher_ReplayPruneAndRun(t *testing.T) {
 	}
 
 	for _, id := range []string{ids1[0], ids2[0]} {
-		deliv, ok := store.GetDelivery(id)
-		if !ok || deliv.Status != core.DeliveryDelivered {
-			t.Fatalf("delivery %s = %+v, want delivered", id, deliv)
+		deliv, err := store.GetDelivery(ctx, id)
+		if err != nil || deliv.Status != core.DeliveryDelivered {
+			t.Fatalf("delivery %s = %+v (err=%v), want delivered", id, deliv, err)
 		}
 	}
 
-	// Seed inbound event and prune old records.
+	// Seed inbound events: evt_old expired before start+48h, evt_fresh expires after start+48h.
 	_, _ = store.RecordIfAbsent(ctx, "github", "evt_old", start.Add(-48*time.Hour), start.Add(-24*time.Hour))
-	_, _ = store.RecordIfAbsent(ctx, "github", "evt_fresh", start, start.Add(24*time.Hour))
+	_, _ = store.RecordIfAbsent(ctx, "github", "evt_fresh", start, start.Add(72*time.Hour))
 
 	clk.Advance(48 * time.Hour)
+	if _, err := d.Prune(ctx, -time.Second, 100); err == nil {
+		t.Fatal("expected error for negative olderThan in Prune")
+	}
 	res, err := d.Prune(ctx, 24*time.Hour, 100)
 	if err != nil {
 		t.Fatalf("Prune err = %v", err)
 	}
 	if res.Deliveries != 2 || res.Inbound != 1 {
 		t.Fatalf("Prune result = %+v, want 2 deliveries and 1 inbound", res)
+	}
+}
+
+func TestDispatcher_BoundedConcurrencyAndExpiredLeaseSkip(t *testing.T) {
+	ctx := context.Background()
+	start := time.Date(2026, 12, 27, 16, 0, 0, 0, time.UTC)
+	clk := newFakeClock(start)
+	store := core.NewMemoryStore()
+
+	var (
+		inFlight atomic.Int32
+		maxSeen  atomic.Int32
+		hits     atomic.Int32
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		cur := inFlight.Add(1)
+		for {
+			prev := maxSeen.Load()
+			if cur <= prev || maxSeen.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		time.Sleep(40 * time.Millisecond)
+		inFlight.Add(-1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	_ = store.CreateEndpoint(ctx, core.Endpoint{
+		ID:     "ep_conc",
+		URL:    srv.URL,
+		Secret: "whsec_YQ==",
+		Status: core.EndpointActive,
+	})
+	for i := 0; i < 6; i++ {
+		_, _ = Enqueue(ctx, store, EnqueueRequest{
+			EventType:  "evt.conc",
+			EndpointID: "ep_conc",
+			Payload:    []byte(`{}`),
+		}, WithClock(clk))
+	}
+
+	d, err := NewDispatcher(
+		store,
+		WithClock(clk),
+		WithConcurrency(3),
+		WithBatchSize(10),
+		WithAllowHTTP(true),
+		WithAllowLoopbackForTesting(true),
+	)
+	if err != nil {
+		t.Fatalf("NewDispatcher: %v", err)
+	}
+	n, err := d.PollOnce(ctx)
+	if err != nil || n != 6 {
+		t.Fatalf("PollOnce = (%d, %v), want (6, nil)", n, err)
+	}
+	if maxSeen.Load() < 2 || maxSeen.Load() > 3 {
+		t.Fatalf("expected bounded concurrency in [2,3], observed max in-flight %d", maxSeen.Load())
+	}
+
+	// Expired lease MUST be skipped without sending HTTP.
+	hitsBefore := hits.Load()
+	expired := start.Add(-time.Second)
+	d.processDelivery(ctx, core.Delivery{
+		ID:          "del_expired",
+		EndpointID:  "ep_conc",
+		EventType:   "evt.expired",
+		Payload:     []byte(`{}`),
+		Status:      core.DeliveryProcessing,
+		LockedUntil: &expired,
+		LockedBy:    d.workerID,
+		MaxAttempts: 5,
+	})
+	if hits.Load() != hitsBefore {
+		t.Fatalf("expected expired lease delivery to be skipped, hits=%d -> %d", hitsBefore, hits.Load())
+	}
+}
+
+func TestDispatcher_GracefulShutdownDefersInFlightAndSemaphoreCancel(t *testing.T) {
+	ctx := context.Background()
+	start := time.Date(2026, 12, 27, 17, 0, 0, 0, time.UTC)
+	clk := newFakeClock(start)
+	store := core.NewMemoryStore()
+
+	entered := make(chan struct{}, 10)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		entered <- struct{}{}
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	_ = store.CreateEndpoint(ctx, core.Endpoint{
+		ID:     "ep_shutdown",
+		URL:    srv.URL,
+		Secret: "whsec_YQ==",
+		Status: core.EndpointActive,
+	})
+	ids, err := Enqueue(ctx, store, EnqueueRequest{
+		EventType:   "evt.shutdown",
+		EndpointID:  "ep_shutdown",
+		Payload:     []byte(`{}`),
+		MaxAttempts: 1,
+	}, WithClock(clk))
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+
+	d, err := NewDispatcher(
+		store,
+		WithClock(clk),
+		WithConcurrency(1),
+		WithCircuitBreaker(1, time.Minute),
+		WithAllowHTTP(true),
+		WithAllowLoopbackForTesting(true),
+	)
+	if err != nil {
+		t.Fatalf("NewDispatcher: %v", err)
+	}
+
+	pollCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	var (
+		n       int
+		pollErr error
+	)
+	go func() {
+		defer close(done)
+		n, pollErr = d.PollOnce(pollCtx)
+	}()
+
+	<-entered
+	cancel()
+	<-done
+
+	if pollErr != nil || n != 1 {
+		t.Fatalf("PollOnce = (%d, %v), want (1, nil)", n, pollErr)
+	}
+
+	deliv, err := store.GetDelivery(ctx, ids[0])
+	if err != nil {
+		t.Fatalf("GetDelivery: %v", err)
+	}
+	if deliv.Status != core.DeliveryPending || deliv.Attempts != 0 || deliv.LastError != "worker shutting down" {
+		t.Fatalf("expected deferred pending delivery with 0 attempts, got %+v", deliv)
+	}
+	ep, err := store.GetEndpoint(ctx, "ep_shutdown")
+	if err != nil {
+		t.Fatalf("GetEndpoint: %v", err)
+	}
+	if ep.CircuitState != core.CircuitClosed || ep.ConsecutiveFailures != 0 {
+		t.Fatalf("expected circuit closed with 0 failures on shutdown, got %+v", ep)
+	}
+	attempts, err := store.ListAttempts(ctx, ids[0])
+	if err != nil || len(attempts) != 0 {
+		t.Fatalf("expected 0 recorded attempts on shutdown, got %+v (err=%v)", attempts, err)
+	}
+
+	// Semaphore cancellation: batch larger than concurrency must return actual dispatched count.
+	for range 3 {
+		_, _ = Enqueue(ctx, store, EnqueueRequest{
+			EventType:   "evt.sem",
+			EndpointID:  "ep_shutdown",
+			Payload:     []byte(`{}`),
+			MaxAttempts: 1,
+		}, WithClock(clk))
+	}
+	d2, err := NewDispatcher(
+		store,
+		WithClock(clk),
+		WithConcurrency(2),
+		WithBatchSize(10),
+		WithCircuitBreaker(1, time.Minute),
+		WithAllowHTTP(true),
+		WithAllowLoopbackForTesting(true),
+	)
+	if err != nil {
+		t.Fatalf("NewDispatcher d2: %v", err)
+	}
+	pollCtx2, cancel2 := context.WithCancel(ctx)
+	done2 := make(chan struct{})
+	var (
+		n2       int
+		pollErr2 error
+	)
+	go func() {
+		defer close(done2)
+		n2, pollErr2 = d2.PollOnce(pollCtx2)
+	}()
+	<-entered
+	<-entered
+	cancel2()
+	<-done2
+
+	if pollErr2 != nil {
+		t.Fatalf("PollOnce2 err: %v", pollErr2)
+	}
+	if n2 != 2 {
+		t.Fatalf("PollOnce2 dispatched count = %d, want 2 (not full batch of 4)", n2)
 	}
 }
 

@@ -1,3 +1,4 @@
+// Package migrations embeds SQL DDL files for PostgreSQL and MySQL/MariaDB.
 package migrations
 
 import "embed"

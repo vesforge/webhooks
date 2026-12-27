@@ -3,8 +3,10 @@ package core_test
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"io/fs"
+	"log/slog"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -38,12 +40,18 @@ func TestValidateSQLIdentifierAndTxContext(t *testing.T) {
 		}
 	}
 
-	invalid := []string{"1bad", "bad-name", "bad.name", "bad;drop", "space name"}
+	invalid := []string{"1bad", "bad-name", "bad.name", "bad;drop", "space name", strings.Repeat("a", core.MaxSchemaLength+1)}
 	for _, name := range invalid {
 		err := core.ValidateSQLIdentifier(name)
 		if !errors.Is(err, core.ErrInvalidIdentifier) {
 			t.Fatalf("ValidateSQLIdentifier(%q) = %v, want ErrInvalidIdentifier", name, err)
 		}
+	}
+	if err := core.ValidateTablePrefix(strings.Repeat("p", core.MaxTablePrefixLength)); err != nil {
+		t.Fatalf("ValidateTablePrefix(max) unexpected error: %v", err)
+	}
+	if err := core.ValidateTablePrefix(strings.Repeat("p", core.MaxTablePrefixLength+1)); !errors.Is(err, core.ErrInvalidIdentifier) {
+		t.Fatalf("ValidateTablePrefix(max+1) = %v, want ErrInvalidIdentifier", err)
 	}
 
 	ctx := context.Background()
@@ -204,9 +212,67 @@ func TestMemoryStoreEndpointLifecycleAndDeepClone(t *testing.T) {
 		t.Fatalf("ListEndpointsForEvent(order.paid) = %+v, want [ep-a, ep-b]", matched)
 	}
 
-	filtered := store.ListEndpoints(core.EndpointFilter{Status: core.EndpointDisabled})
+	filtered, err := store.ListEndpoints(ctx, core.EndpointFilter{Status: core.EndpointDisabled})
+	if err != nil {
+		t.Fatalf("ListEndpoints error: %v", err)
+	}
 	if len(filtered) != 1 || filtered[0].ID != "ep-c" {
 		t.Fatalf("ListEndpoints(disabled) = %+v, want [ep-c]", filtered)
+	}
+
+	// UpdateEndpoint, RotateEndpointSecret, DeleteEndpoint.
+	if err := store.UpdateEndpoint(ctx, core.Endpoint{
+		ID:         "ep-b",
+		URL:        "https://example.com/b-updated",
+		EventTypes: []string{"invoice.paid"},
+		Metadata:   map[string]string{"env": "staging"},
+		UpdatedAt:  now.Add(time.Minute),
+	}); err != nil {
+		t.Fatalf("UpdateEndpoint error: %v", err)
+	}
+	rotated, err := store.RotateEndpointSecret(ctx, "ep-b", "whsec_new", now.Add(2*time.Hour), now.Add(2*time.Minute))
+	if err != nil {
+		t.Fatalf("RotateEndpointSecret error: %v", err)
+	}
+	if rotated.Secret != "whsec_new" || rotated.PreviousSecret != "whsec_abc" || rotated.PreviousSecretExpiresAt == nil {
+		t.Fatalf("unexpected rotated endpoint: %+v", rotated)
+	}
+	if err := store.DeleteEndpoint(ctx, "ep-c"); err != nil {
+		t.Fatalf("DeleteEndpoint error: %v", err)
+	}
+	if _, err := store.GetEndpoint(ctx, "ep-c"); !errors.Is(err, core.ErrEndpointNotFound) {
+		t.Fatalf("expected ErrEndpointNotFound after delete, got %v", err)
+	}
+}
+
+func TestEndpointSecretRedaction(t *testing.T) {
+	ep := core.Endpoint{
+		ID:             "ep-secret",
+		URL:            "https://example.com/hook",
+		Secret:         "super-secret-value",
+		PreviousSecret: "old-secret-value",
+		Status:         core.EndpointActive,
+		CircuitState:   core.CircuitClosed,
+	}
+
+	raw, err := json.Marshal(ep)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	jsonStr := string(raw)
+	if strings.Contains(jsonStr, "super-secret-value") || strings.Contains(jsonStr, "old-secret-value") {
+		t.Fatalf("JSON marshaling leaked endpoint secrets: %s", jsonStr)
+	}
+
+	var logBuf strings.Builder
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	logger.Info("endpoint loaded", slog.Any("endpoint", ep))
+	logStr := logBuf.String()
+	if strings.Contains(logStr, "super-secret-value") || strings.Contains(logStr, "old-secret-value") {
+		t.Fatalf("slog output leaked endpoint secrets: %s", logStr)
+	}
+	if !strings.Contains(logStr, "[REDACTED]") {
+		t.Fatalf("expected [REDACTED] in slog output, got: %s", logStr)
 	}
 }
 
@@ -226,7 +292,13 @@ func TestMemoryStoreCircuitBreakerAndAutoDisable(t *testing.T) {
 	}
 
 	cooldown := time.Minute
-	ep, err := store.RecordEndpointFailure(ctx, "ep-cb", 2, cooldown, 4, "too many failures", now)
+	policy := core.FailurePolicy{
+		FailureThreshold:     2,
+		Cooldown:             cooldown,
+		AutoDisableThreshold: 4,
+		DisableReason:        "too many failures",
+	}
+	ep, err := store.RecordEndpointFailure(ctx, "ep-cb", policy, now)
 	if err != nil {
 		t.Fatalf("RecordEndpointFailure(1) error: %v", err)
 	}
@@ -234,7 +306,7 @@ func TestMemoryStoreCircuitBreakerAndAutoDisable(t *testing.T) {
 		t.Fatalf("unexpected state after 1st failure: %+v", ep)
 	}
 
-	ep, err = store.RecordEndpointFailure(ctx, "ep-cb", 2, cooldown, 4, "too many failures", now.Add(time.Second))
+	ep, err = store.RecordEndpointFailure(ctx, "ep-cb", policy, now.Add(time.Second))
 	if err != nil {
 		t.Fatalf("RecordEndpointFailure(2) error: %v", err)
 	}
@@ -281,14 +353,20 @@ func TestMemoryStoreCircuitBreakerAndAutoDisable(t *testing.T) {
 	}
 
 	// Auto-disable threshold reached after 2 failures with threshold=2.
-	ep, err = store.RecordEndpointFailure(ctx, "ep-cb", 1, cooldown, 2, "auto-disabled", probeAt.Add(2*time.Second))
+	disablePolicy := core.FailurePolicy{
+		FailureThreshold:     1,
+		Cooldown:             cooldown,
+		AutoDisableThreshold: 2,
+		DisableReason:        "auto-disabled",
+	}
+	ep, err = store.RecordEndpointFailure(ctx, "ep-cb", disablePolicy, probeAt.Add(2*time.Second))
 	if err != nil {
 		t.Fatalf("RecordEndpointFailure error: %v", err)
 	}
 	if ep.Status != core.EndpointActive {
 		t.Fatalf("expected active after 1 failure, got %s", ep.Status)
 	}
-	ep, err = store.RecordEndpointFailure(ctx, "ep-cb", 1, cooldown, 2, "auto-disabled", probeAt.Add(3*time.Second))
+	ep, err = store.RecordEndpointFailure(ctx, "ep-cb", disablePolicy, probeAt.Add(3*time.Second))
 	if err != nil {
 		t.Fatalf("RecordEndpointFailure error: %v", err)
 	}
@@ -328,7 +406,7 @@ func TestMemoryStoreHalfOpenProbeLeaseReclaim(t *testing.T) {
 		t.Fatalf("CreateEndpoint error: %v", err)
 	}
 
-	if _, err := store.RecordEndpointFailure(ctx, "ep-probe", 1, time.Second, 0, "", now); err != nil {
+	if _, err := store.RecordEndpointFailure(ctx, "ep-probe", core.FailurePolicy{FailureThreshold: 1, Cooldown: time.Second}, now); err != nil {
 		t.Fatalf("RecordEndpointFailure error: %v", err)
 	}
 
@@ -399,7 +477,7 @@ func TestMemoryStoreDeliveryLifecycleReplayAndPrune(t *testing.T) {
 	if err := store.RescheduleDeferred(ctx, "del-1", "worker-1", "circuit open", now.Add(3*time.Second)); err != nil {
 		t.Fatalf("RescheduleDeferred error: %v", err)
 	}
-	gotD1, _ := store.GetDelivery("del-1")
+	gotD1, _ := store.GetDelivery(ctx, "del-1")
 	if gotD1.Status != core.DeliveryPending || gotD1.Attempts != 0 || gotD1.LockedBy != "" {
 		t.Fatalf("unexpected delivery state after RescheduleDeferred: %+v", gotD1)
 	}
@@ -427,9 +505,19 @@ func TestMemoryStoreDeliveryLifecycleReplayAndPrune(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("RecordAttempt(1) error: %v", err)
 	}
+	// Post-replay attempt with lower AttemptNumber=1 but later CreatedAt MUST sort last.
+	if err := store.RecordAttempt(ctx, core.DeliveryAttempt{
+		DeliveryID:    "del-1",
+		EndpointID:    "ep-1",
+		AttemptNumber: 1,
+		StatusCode:    201,
+		CreatedAt:     now.Add(7 * time.Second),
+	}); err != nil {
+		t.Fatalf("RecordAttempt(replay-1) error: %v", err)
+	}
 	attempts, err := store.ListAttempts(ctx, "del-1")
-	if err != nil || len(attempts) != 2 || attempts[0].AttemptNumber != 1 || attempts[1].AttemptNumber != 2 {
-		t.Fatalf("unexpected ordered attempts: %+v (err=%v)", attempts, err)
+	if err != nil || len(attempts) != 3 || attempts[0].StatusCode != 500 || attempts[1].StatusCode != 200 || attempts[2].StatusCode != 201 {
+		t.Fatalf("unexpected chronologically ordered attempts: %+v (err=%v)", attempts, err)
 	}
 
 	if err := store.MarkDelivered(ctx, "del-1", "worker-1", now.Add(6*time.Second)); err != nil {
@@ -437,6 +525,10 @@ func TestMemoryStoreDeliveryLifecycleReplayAndPrune(t *testing.T) {
 	}
 	if err := store.MarkRetry(ctx, "del-2", "worker-1", "500", now.Add(7*time.Second)); err != nil {
 		t.Fatalf("MarkRetry error: %v", err)
+	}
+	// Empty workerID is rejected.
+	if err := store.MarkDelivered(ctx, "del-2", "", now); !errors.Is(err, core.ErrEmptyWorkerID) {
+		t.Fatalf("expected ErrEmptyWorkerID, got %v", err)
 	}
 	// Replay on non-dead del-2 must return ErrDeliveryNotFound.
 	if err := store.Replay(ctx, "del-2", now.Add(8*time.Second)); !errors.Is(err, core.ErrDeliveryNotFound) {
@@ -455,7 +547,7 @@ func TestMemoryStoreDeliveryLifecycleReplayAndPrune(t *testing.T) {
 	if err != nil || replayed != 1 {
 		t.Fatalf("ReplayDeadByEndpoint = (%d, %v), want (1, nil)", replayed, err)
 	}
-	gotD2, _ := store.GetDelivery("del-2")
+	gotD2, _ := store.GetDelivery(ctx, "del-2")
 	if gotD2.Status != core.DeliveryPending || gotD2.Attempts != 0 {
 		t.Fatalf("expected pending attempts=0 after replay, got %+v", gotD2)
 	}
@@ -465,14 +557,15 @@ func TestMemoryStoreDeliveryLifecycleReplayAndPrune(t *testing.T) {
 	if err != nil || pruned != 1 {
 		t.Fatalf("PruneDeliveries = (%d, %v), want (1, nil)", pruned, err)
 	}
-	if _, ok := store.GetDelivery("del-1"); ok {
-		t.Fatalf("expected del-1 to be pruned")
+	if _, err := store.GetDelivery(ctx, "del-1"); !errors.Is(err, core.ErrDeliveryNotFound) {
+		t.Fatalf("expected del-1 to be pruned, got %v", err)
 	}
 	if attemptsAfter, _ := store.ListAttempts(ctx, "del-1"); len(attemptsAfter) != 0 {
 		t.Fatalf("expected del-1 attempts to be pruned, got %d", len(attemptsAfter))
 	}
-	if len(store.ListDeliveries(core.DeliveryFilter{EndpointID: "ep-1"})) != 1 {
-		t.Fatalf("expected del-2 to remain after pruning del-1")
+	remaining, err := store.ListDeliveries(ctx, core.DeliveryFilter{EndpointID: "ep-1"})
+	if err != nil || len(remaining) != 1 {
+		t.Fatalf("expected del-2 to remain after pruning del-1, got %v (err=%v)", remaining, err)
 	}
 }
 

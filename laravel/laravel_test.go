@@ -276,7 +276,7 @@ func TestVerifyWebhookMiddleware(t *testing.T) {
 	t.Run("missing header returns 400", func(t *testing.T) {
 		mw := VerifyWebhook{
 			Scheme:  inbound.SchemeStandardWebhooks,
-			Secrets: []string{"secret"},
+			Secrets: []string{"whsec_dGVzdC1zZWNyZXQta2V5LTEyMzQ1Njc4OTA="},
 			Clock:   clk,
 		}
 		req := httptest.NewRequest(http.MethodPost, "/webhooks/standard", bytes.NewBufferString(`{}`))
@@ -286,6 +286,82 @@ func TestVerifyWebhookMiddleware(t *testing.T) {
 		})
 		if res.Status != http.StatusBadRequest {
 			t.Fatalf("expected 400 Bad Request, got %d", res.Status)
+		}
+	})
+
+	t.Run("invalid verifier config returns redacted 500", func(t *testing.T) {
+		mw := VerifyWebhook{
+			Scheme:  inbound.SchemeStandardWebhooks,
+			Secrets: []string{"!!!not-base64!!!"},
+			Clock:   clk,
+		}
+		req := httptest.NewRequest(http.MethodPost, "/webhooks/standard", bytes.NewBufferString(`{}`))
+		res := mw.Handle(&web.Request{Request: req}, func(*web.Request) *web.Response {
+			t.Fatal("next should not be called")
+			return nil
+		})
+		if res.Status != http.StatusInternalServerError {
+			t.Fatalf("expected 500, got %d", res.Status)
+		}
+		if strings.Contains(string(res.Body), "inbound:") {
+			t.Fatalf("expected raw error hidden from 500 body, got %q", string(res.Body))
+		}
+	})
+
+	t.Run("Stripe Deduplicate auto-wires StripeJSONIDExtractor and releases on 5xx/panic", func(t *testing.T) {
+		secret := "whsec_stripe_auto_dedup"
+		payload := []byte(`{"id":"evt_stripe_auto","type":"charge.succeeded"}`)
+		ts := strconv.FormatInt(now.Unix(), 10)
+		mac := hmac.New(sha256.New, []byte(secret))
+		mac.Write([]byte(ts + "."))
+		mac.Write(payload)
+		sig := hex.EncodeToString(mac.Sum(nil))
+
+		dedup := inbound.NewMemoryDeduplicator(inbound.WithMemoryDedupClock(clk))
+		mw := VerifyWebhook{
+			Scheme:       inbound.SchemeStripe,
+			Secrets:      []string{secret},
+			Deduplicate:  true,
+			Deduplicator: dedup,
+			Clock:        clk,
+		}
+
+		newReq := func() *web.Request {
+			req := httptest.NewRequest(http.MethodPost, "/webhooks/stripe", bytes.NewReader(payload))
+			req.Header.Set("Stripe-Signature", fmt.Sprintf("t=%s,v1=%s", ts, sig))
+			return &web.Request{Request: req}
+		}
+
+		// First call returns 500 -> releases dedup marker.
+		res1 := mw.Handle(newReq(), func(r *web.Request) *web.Response {
+			ev, _ := inbound.VerifiedEventFromContext(r.Context())
+			if ev.ID != "evt_stripe_auto" {
+				t.Fatalf("expected auto-extracted Stripe ID, got %q", ev.ID)
+			}
+			return &web.Response{Status: http.StatusInternalServerError}
+		})
+		if res1.Status != http.StatusInternalServerError {
+			t.Fatalf("expected 500, got %d", res1.Status)
+		}
+
+		// Second call panics -> releases dedup marker and re-panics.
+		var panicked any
+		func() {
+			defer func() { panicked = recover() }()
+			mw.Handle(newReq(), func(*web.Request) *web.Response {
+				panic("handler boom")
+			})
+		}()
+		if panicked != "handler boom" {
+			t.Fatalf("expected re-panic, got %v", panicked)
+		}
+
+		// Third call succeeds (marker was released both times).
+		res3 := mw.Handle(newReq(), func(*web.Request) *web.Response {
+			return &web.Response{Status: http.StatusCreated}
+		})
+		if res3.Status != http.StatusCreated {
+			t.Fatalf("expected 201 after dedup releases, got %d", res3.Status)
 		}
 	})
 
@@ -440,13 +516,19 @@ type stubDBTX struct {
 }
 
 func TestTxExtractorAndStoresFromContext(t *testing.T) {
-	t.Run("plain context returns nil", func(t *testing.T) {
+	t.Run("plain context returns nil and ErrDatabaseUnavailable", func(t *testing.T) {
 		ctx := context.Background()
 		if got := TxExtractor("")(ctx); got != nil {
 			t.Fatalf("expected nil on plain context, got %v", got)
 		}
 		if got := TxExtractor("reporting")(ctx); got != nil {
 			t.Fatalf("expected nil on plain context for named connection, got %v", got)
+		}
+		if _, err := StoresFromContext(ctx, Config{}); !errors.Is(err, ErrDatabaseUnavailable) {
+			t.Fatalf("expected ErrDatabaseUnavailable on plain context, got %v", err)
+		}
+		if err := migrateFromContext(ctx, Config{}); !errors.Is(err, ErrDatabaseUnavailable) {
+			t.Fatalf("expected ErrDatabaseUnavailable from migrateFromContext on plain context, got %v", err)
 		}
 	})
 
@@ -506,6 +588,49 @@ func TestTxExtractorAndStoresFromContext(t *testing.T) {
 			t.Fatalf("default db.Transaction: %v", err)
 		}
 
+		// StoresFromContext binds its extractor to the resolved pool (default conn must NOT inherit reporting tx,
+		// and reporting conn must NOT inherit default tx).
+		defaultStore, err := StoresFromContext(appCtx, Config{})
+		if err != nil {
+			t.Fatalf("StoresFromContext default: %v", err)
+		}
+		reportingStore, err := StoresFromContext(appCtx, Config{Connection: "reporting"})
+		if err != nil {
+			t.Fatalf("StoresFromContext reporting: %v", err)
+		}
+
+		// Inside default tx: reportingStore must NOT use default tx; defaultStore MUST use default tx.
+		err = db.Transaction(appCtx, func(txCtx context.Context) error {
+			pgDrv.resetExecs()
+			myDrv.resetExecs()
+			_ = defaultStore.DeleteInbound(txCtx, "src", "evt")
+			if !pgDrv.sawExecInTx("webhook_inbound_events") {
+				t.Fatal("defaultStore did not execute inside default transaction")
+			}
+
+			pgDrv.resetExecs()
+			myDrv.resetExecs()
+			_ = reportingStore.DeleteInbound(txCtx, "src", "evt")
+			if pgDrv.sawExecSubstring("webhook_inbound_events") || myDrv.sawExecInTx("webhook_inbound_events") {
+				t.Fatal("reportingStore leaked transaction from default connection")
+			}
+
+			// RefreshDatabase / AsCommitted() scenario: frame may be nil, yet conn.InTransaction() is true.
+			committedCtx := db.From(txCtx).AsCommitted().Context(txCtx)
+			if got := TxExtractor("")(committedCtx); got == nil {
+				t.Fatal("expected TxExtractor(\"\") to return active tx under AsCommitted()")
+			}
+			pgDrv.resetExecs()
+			_ = defaultStore.DeleteInbound(committedCtx, "src", "evt")
+			if !pgDrv.sawExecInTx("webhook_inbound_events") {
+				t.Fatal("defaultStore did not execute inside AsCommitted() transaction")
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("default AsCommitted db.Transaction: %v", err)
+		}
+
 		reportingCtx := db.Connection(appCtx, "reporting")
 		err = db.Transaction(reportingCtx, func(txCtx context.Context) error {
 			if got := TxExtractor("reporting")(txCtx); got == nil {
@@ -516,6 +641,19 @@ func TestTxExtractorAndStoresFromContext(t *testing.T) {
 			}
 			if got := TxExtractor("")(db.Outside(txCtx)); got != nil {
 				t.Fatalf("expected nil after db.Outside, got %v", got)
+			}
+			// Execute a write on defaultStore while reporting tx is active: it must NOT use reporting tx.
+			pgDrv.resetExecs()
+			myDrv.resetExecs()
+			_ = defaultStore.DeleteInbound(txCtx, "src", "evt")
+			if myDrv.sawExecSubstring("webhook_inbound_events") || pgDrv.sawExecInTx("webhook_inbound_events") {
+				t.Fatal("defaultStore leaked transaction from named 'reporting' connection")
+			}
+			pgDrv.resetExecs()
+			myDrv.resetExecs()
+			_ = reportingStore.DeleteInbound(txCtx, "src", "evt")
+			if !myDrv.sawExecInTx("webhook_inbound_events") {
+				t.Fatal("reportingStore did not execute inside reporting transaction")
 			}
 			return nil
 		})
@@ -574,8 +712,8 @@ func TestTxExtractorAndStoresFromContext(t *testing.T) {
 		if err != nil {
 			t.Fatalf("pkg.Enqueue inside db.Transaction: %v", err)
 		}
-		if !pgDrv.sawExecSubstring("INSERT INTO webhook_deliveries") {
-			t.Fatalf("expected INSERT INTO webhook_deliveries on driver, got queries=%v", pgDrv.execQueries())
+		if !pgDrv.sawExecSubstring(`INSERT INTO "webhook_deliveries"`) {
+			t.Fatalf(`expected INSERT INTO "webhook_deliveries" on driver, got queries=%v`, pgDrv.execQueries())
 		}
 	})
 }
@@ -641,9 +779,9 @@ func TestDispatchCommand(t *testing.T) {
 	if received.Load() != 1 {
 		t.Fatalf("expected 1 delivered webhook, got %d", received.Load())
 	}
-	deliveries := store.ListDeliveries(core.DeliveryFilter{EndpointID: "ep-dispatch"})
-	if len(deliveries) != 1 || deliveries[0].Status != core.DeliveryDelivered {
-		t.Fatalf("expected delivered status, got %+v", deliveries)
+	deliveries, err := store.ListDeliveries(ctx, core.DeliveryFilter{EndpointID: "ep-dispatch"})
+	if err != nil || len(deliveries) != 1 || deliveries[0].Status != core.DeliveryDelivered {
+		t.Fatalf("expected delivered status, got %+v (err=%v)", deliveries, err)
 	}
 }
 
@@ -679,9 +817,21 @@ func TestReplayCommand(t *testing.T) {
 		if !strings.Contains(stderr, "disabled") || !strings.Contains(stderr, "Replayed delivery dlv-disabled-dead-1") {
 			t.Fatalf("expected disabled warning and success in stderr, got %q", stderr)
 		}
-		d, _ := store.GetDelivery("dlv-disabled-dead-1")
+		d, _ := store.GetDelivery(context.Background(), "dlv-disabled-dead-1")
 		if d.Status != core.DeliveryPending || d.Attempts != 0 {
 			t.Fatalf("expected pending with 0 attempts, got %+v", d)
+		}
+	})
+
+	t.Run("replay rejects invalid flag combinations", func(t *testing.T) {
+		store := seedStore(t)
+		cmd := &replayCommand{storeOverride: store, clock: clk}
+		if _, _, err := runCommandWithFlags(t, context.Background(), cmd, "-id", "d1", "-endpoint", "ep-1"); err == nil {
+			t.Fatal("expected error for mutually exclusive -id and -endpoint")
+		}
+		cmd2 := &replayCommand{storeOverride: store, clock: clk}
+		if _, _, err := runCommandWithFlags(t, context.Background(), cmd2, "-enable-endpoint"); err == nil {
+			t.Fatal("expected error for -enable-endpoint without -id or -endpoint")
 		}
 	})
 
@@ -702,19 +852,18 @@ func TestReplayCommand(t *testing.T) {
 		if err != nil || ep.Status != core.EndpointActive {
 			t.Fatalf("expected endpoint enabled, got ep=%+v err=%v", ep, err)
 		}
-		d, _ := store.GetDelivery("dlv-disabled-dead-1")
+		d, _ := store.GetDelivery(context.Background(), "dlv-disabled-dead-1")
 		if d.Status != core.DeliveryPending || d.Attempts != 0 {
 			t.Fatalf("expected pending with 0 attempts, got %+v", d)
 		}
 	})
 
-	t.Run("replay by -id with -enable-endpoint via ctx GetDelivery", func(t *testing.T) {
-		mem := seedStore(t)
-		store := &ctxDeliveryStore{MemoryStore: mem}
+	t.Run("replay by -id with -enable-endpoint via MemoryStore", func(t *testing.T) {
+		store := seedStore(t)
 		cmd := &replayCommand{storeOverride: store, clock: clk}
 		_, stderr, err := runCommandWithFlags(t, context.Background(), cmd, "-id", "dlv-disabled-dead-1", "-enable-endpoint")
 		if err != nil {
-			t.Fatalf("replay by id with enable-endpoint (ctx store): %v", err)
+			t.Fatalf("replay by id with enable-endpoint: %v", err)
 		}
 		if strings.Contains(stderr, "is disabled") {
 			t.Fatalf("did not expect disabled warning when -enable-endpoint is used, got %q", stderr)
@@ -723,7 +872,7 @@ func TestReplayCommand(t *testing.T) {
 		if err != nil || ep.Status != core.EndpointActive {
 			t.Fatalf("expected endpoint enabled, got ep=%+v err=%v", ep, err)
 		}
-		d, _ := mem.GetDelivery("dlv-disabled-dead-1")
+		d, _ := store.GetDelivery(context.Background(), "dlv-disabled-dead-1")
 		if d.Status != core.DeliveryPending || d.Attempts != 0 {
 			t.Fatalf("expected pending with 0 attempts, got %+v", d)
 		}
@@ -746,8 +895,8 @@ func TestReplayCommand(t *testing.T) {
 		if err != nil || ep.Status != core.EndpointActive {
 			t.Fatalf("expected endpoint enabled, got ep=%+v err=%v", ep, err)
 		}
-		d1, _ := store.GetDelivery("dlv-disabled-dead-1")
-		d2, _ := store.GetDelivery("dlv-disabled-dead-2")
+		d1, _ := store.GetDelivery(context.Background(), "dlv-disabled-dead-1")
+		d2, _ := store.GetDelivery(context.Background(), "dlv-disabled-dead-2")
 		if d1.Status != core.DeliveryPending || d2.Status != core.DeliveryDead {
 			t.Fatalf("expected limit=1 to replay only first dead delivery, got d1=%s d2=%s", d1.Status, d2.Status)
 		}
@@ -795,24 +944,36 @@ func TestPruneCommand(t *testing.T) {
 		t.Fatalf("expected Pruned deliveries=1 inbound=1, got %q", stderr)
 	}
 
-	if _, ok := store.GetDelivery("dlv-old"); ok {
+	if _, err := store.GetDelivery(ctx, "dlv-old"); !errors.Is(err, core.ErrDeliveryNotFound) {
 		t.Fatal("expected dlv-old to be pruned")
 	}
-	if _, ok := store.GetDelivery("dlv-recent"); !ok {
+	if _, err := store.GetDelivery(ctx, "dlv-recent"); err != nil {
 		t.Fatal("expected dlv-recent to be retained")
 	}
-}
 
-type ctxDeliveryStore struct {
-	*core.MemoryStore
-}
-
-func (s *ctxDeliveryStore) GetDelivery(_ context.Context, id string) (core.Delivery, error) {
-	d, ok := s.MemoryStore.GetDelivery(id)
-	if !ok {
-		return core.Delivery{}, core.ErrDeliveryNotFound
+	// Verify batch looping with -limit=2 and -older-than.
+	for i := 0; i < 5; i++ {
+		id := fmt.Sprintf("dlv-batch-%d", i)
+		_ = store.InsertDeliveries(ctx, []core.Delivery{
+			{ID: id, EndpointID: "ep-1", EventType: "e", Payload: []byte("{}"), Status: core.DeliveryDelivered, AvailableAt: oldTime, CreatedAt: oldTime, DeliveredAt: &oldTime},
+		})
 	}
-	return d, nil
+	for i := 0; i < 3; i++ {
+		_, _ = store.RecordIfAbsent(ctx, "standard", fmt.Sprintf("in-batch-%d", i), oldTime.Add(-time.Hour), oldTime)
+	}
+	batchCmd := &pruneCommand{storeOverride: store, clock: clk}
+	_, stderr, err = runCommandWithFlags(t, ctx, batchCmd, "-limit", "2", "-older-than", "72h")
+	if err != nil {
+		t.Fatalf("batch pruneCommand.Run: %v", err)
+	}
+	if !strings.Contains(stderr, "Pruned deliveries=5 inbound=3") {
+		t.Fatalf("expected batch loop to prune all 5 deliveries and 3 inbound, got %q", stderr)
+	}
+}
+
+type recordedExec struct {
+	query string
+	inTx  bool
 }
 
 type fakeLaravelDriver struct {
@@ -820,7 +981,7 @@ type fakeLaravelDriver struct {
 	dialect db.Dialect
 
 	mu       sync.Mutex
-	execs    []string
+	execs    []recordedExec
 	queryRow []driver.Value
 }
 
@@ -846,25 +1007,38 @@ func (d *fakeLaravelDriver) setQueryRow(vals []driver.Value) {
 	d.queryRow = vals
 }
 
-func (d *fakeLaravelDriver) recordExec(q string) {
+func (d *fakeLaravelDriver) recordExec(q string, inTx bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.execs = append(d.execs, q)
+	d.execs = append(d.execs, recordedExec{query: q, inTx: inTx})
 }
 
 func (d *fakeLaravelDriver) execQueries() []string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	out := make([]string, len(d.execs))
-	copy(out, d.execs)
+	for i, e := range d.execs {
+		out[i] = e.query
+	}
 	return out
 }
 
 func (d *fakeLaravelDriver) sawExecSubstring(sub string) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	for _, q := range d.execs {
-		if strings.Contains(q, sub) {
+	for _, e := range d.execs {
+		if strings.Contains(e.query, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *fakeLaravelDriver) sawExecInTx(sub string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, e := range d.execs {
+		if e.inTx && strings.Contains(e.query, sub) {
 			return true
 		}
 	}
@@ -876,27 +1050,32 @@ type fakeConnector struct {
 }
 
 func (c fakeConnector) Connect(_ context.Context) (driver.Conn, error) {
-	return fakeConn{drv: c.drv}, nil
+	return &fakeConn{drv: c.drv}, nil
 }
 func (fakeConnector) Driver() driver.Driver { return nil }
 
 type fakeConn struct {
-	drv *fakeLaravelDriver
+	drv  *fakeLaravelDriver
+	inTx bool
 }
 
-func (fakeConn) Prepare(_ string) (driver.Stmt, error) { return nil, nil }
-func (fakeConn) Close() error                          { return nil }
-func (fakeConn) Begin() (driver.Tx, error)             { return fakeTx{}, nil }
-func (fakeConn) BeginTx(_ context.Context, _ driver.TxOptions) (driver.Tx, error) {
-	return fakeTx{}, nil
+func (*fakeConn) Prepare(_ string) (driver.Stmt, error) { return nil, nil }
+func (*fakeConn) Close() error                          { return nil }
+func (c *fakeConn) Begin() (driver.Tx, error) {
+	c.inTx = true
+	return fakeTx{conn: c}, nil
 }
-func (c fakeConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+func (c *fakeConn) BeginTx(_ context.Context, _ driver.TxOptions) (driver.Tx, error) {
+	c.inTx = true
+	return fakeTx{conn: c}, nil
+}
+func (c *fakeConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
 	if c.drv != nil {
-		c.drv.recordExec(query)
+		c.drv.recordExec(query, c.inTx)
 	}
 	return driver.RowsAffected(0), nil
 }
-func (c fakeConn) QueryContext(_ context.Context, _ string, _ []driver.NamedValue) (driver.Rows, error) {
+func (c *fakeConn) QueryContext(_ context.Context, _ string, _ []driver.NamedValue) (driver.Rows, error) {
 	var row []driver.Value
 	if c.drv != nil {
 		c.drv.mu.Lock()
@@ -936,7 +1115,9 @@ func (r *fakeRows) Next(dest []driver.Value) error {
 	return nil
 }
 
-type fakeTx struct{}
+type fakeTx struct {
+	conn *fakeConn
+}
 
-func (fakeTx) Commit() error   { return nil }
-func (fakeTx) Rollback() error { return nil }
+func (t fakeTx) Commit() error   { t.conn.inTx = false; return nil }
+func (t fakeTx) Rollback() error { t.conn.inTx = false; return nil }

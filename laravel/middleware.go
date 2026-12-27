@@ -16,7 +16,11 @@ import (
 // deduplicates events, and attaches the VerifiedEvent to the request context.
 //
 // When Verifier is non-nil, it is used directly; otherwise a Verifier is built
-// from Secrets, Scheme, HMACConfig, Tolerance, MaxBodyBytes, and deduplication fields.
+// from Secrets, Scheme, HMACConfig, Tolerance, MaxBodyBytes, IDHeader,
+// IDExtractor, and deduplication fields.
+//
+// If the downstream handler returns HTTP 5xx or panics, the deduplication marker
+// is released so sender retries are processed.
 type VerifyWebhook struct {
 	// Verifier optionally supplies a pre-configured inbound.Verifier.
 	Verifier *inbound.Verifier
@@ -29,6 +33,14 @@ type VerifyWebhook struct {
 
 	// HMACConfig configures generic HMAC verification when Scheme is inbound.SchemeHMAC.
 	HMACConfig *inbound.HMACConfig
+
+	// IDHeader overrides the header used to extract VerifiedEvent.ID.
+	IDHeader string
+
+	// IDExtractor overrides extraction of VerifiedEvent.ID after signature verification.
+	// When Scheme is inbound.SchemeStripe and deduplication is enabled with neither
+	// IDHeader nor IDExtractor set, inbound.StripeJSONIDExtractor is wired automatically.
+	IDExtractor func(headers http.Header, body []byte) string
 
 	// Tolerance sets the timestamp replay tolerance window (defaults to 5m).
 	Tolerance time.Duration
@@ -82,8 +94,21 @@ func (m VerifyWebhook) Handle(r *web.Request, next web.Next) *web.Response {
 		return mapVerifyError(err, m.RejectDuplicates)
 	}
 
-	r = r.WithHTTP(r.Request.WithContext(inbound.WithVerifiedEvent(r.Context(), ev)))
-	return next(r)
+	reqCtx := r.Context()
+	r = r.WithHTTP(r.Request.WithContext(inbound.WithVerifiedEvent(reqCtx, ev)))
+
+	defer func() {
+		if recVal := recover(); recVal != nil {
+			_ = verifier.ReleaseDedup(reqCtx, ev.ID)
+			panic(recVal)
+		}
+	}()
+
+	resp := next(r)
+	if resp != nil && resp.Status >= http.StatusInternalServerError {
+		_ = verifier.ReleaseDedup(reqCtx, ev.ID)
+	}
+	return resp
 }
 
 func (m VerifyWebhook) resolveVerifier(r *web.Request) (*inbound.Verifier, *web.Response) {
@@ -99,6 +124,16 @@ func (m VerifyWebhook) resolveVerifier(r *web.Request) (*inbound.Verifier, *web.
 	var opts []inbound.Option
 	if m.HMACConfig != nil {
 		opts = append(opts, inbound.WithHMACConfig(*m.HMACConfig))
+	}
+	if m.IDHeader != "" {
+		opts = append(opts, inbound.WithIDHeader(m.IDHeader))
+	}
+	idExtractor := m.IDExtractor
+	if idExtractor == nil && scheme == inbound.SchemeStripe && (m.Deduplicate || m.Deduplicator != nil) && m.IDHeader == "" {
+		idExtractor = inbound.StripeJSONIDExtractor
+	}
+	if idExtractor != nil {
+		opts = append(opts, inbound.WithIDExtractor(idExtractor))
 	}
 	if m.Tolerance > 0 {
 		opts = append(opts, inbound.WithTolerance(m.Tolerance))
@@ -139,7 +174,7 @@ func (m VerifyWebhook) resolveVerifier(r *web.Request) (*inbound.Verifier, *web.
 
 	verifier, err := inbound.NewVerifier(scheme, m.Secrets, opts...)
 	if err != nil {
-		return nil, plainError(http.StatusInternalServerError, err.Error())
+		return nil, plainError(http.StatusInternalServerError, "invalid webhook verifier configuration")
 	}
 	return verifier, nil
 }
@@ -156,7 +191,8 @@ func mapVerifyError(err error, rejectDuplicates bool) *web.Response {
 	case errors.Is(err, inbound.ErrMissingSignature),
 		errors.Is(err, inbound.ErrMissingTimestamp),
 		errors.Is(err, inbound.ErrInvalidTimestamp),
-		errors.Is(err, inbound.ErrMissingWebhookID):
+		errors.Is(err, inbound.ErrMissingWebhookID),
+		errors.Is(err, inbound.ErrInvalidWebhookID):
 		return plainError(http.StatusBadRequest, err.Error())
 	case errors.Is(err, inbound.ErrInvalidSignature),
 		errors.Is(err, inbound.ErrTimestampExpired):

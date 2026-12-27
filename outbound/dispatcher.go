@@ -1,3 +1,5 @@
+// Package outbound provides SSRF-hardened HTTP clients, Standard Webhooks v1
+// signing, transactional enqueueing, and a concurrent delivery dispatcher.
 package outbound
 
 import (
@@ -6,11 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"math/rand/v2"
 	"net/http"
 	"net/netip"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/vesforge/webhooks/core"
@@ -18,6 +22,7 @@ import (
 
 const (
 	defaultBatchSize        = 50
+	defaultConcurrency      = 10
 	defaultPollInterval     = 1 * time.Second
 	defaultLeaseDuration    = 30 * time.Second
 	defaultMaxAttempts      = 5
@@ -27,6 +32,8 @@ const (
 	defaultMaxResponseBytes = 64 * 1024
 	defaultCircuitThreshold = 5
 	defaultCircuitCooldown  = 1 * time.Minute
+	maxCircuitDeferJitter   = 5 * time.Second
+	postHTTPWriteTimeout    = 5 * time.Second
 	maxStoredTextBytes      = 4096
 )
 
@@ -53,6 +60,7 @@ type EnqueueOption interface {
 type dispatcherConfig struct {
 	workerID                string
 	batchSize               int
+	concurrency             int
 	pollInterval            time.Duration
 	leaseDuration           time.Duration
 	defaultMaxAttempts      int
@@ -69,11 +77,25 @@ type dispatcherConfig struct {
 	circuitCooldown         time.Duration
 	autoDisableThreshold    int
 	clock                   core.Clock
+	errorHandler            func(error)
+	logger                  *slog.Logger
 }
 
 // DispatcherOption configures a Dispatcher.
 type DispatcherOption interface {
 	applyDispatcher(*dispatcherConfig)
+}
+
+// ClockOption configures the Clock used by Enqueue or Dispatcher.
+type ClockOption interface {
+	EnqueueOption
+	DispatcherOption
+}
+
+// MaxAttemptsOption configures the default MaxAttempts used by Enqueue or Dispatcher.
+type MaxAttemptsOption interface {
+	EnqueueOption
+	DispatcherOption
 }
 
 type dispatcherOptionFunc func(*dispatcherConfig)
@@ -99,7 +121,7 @@ func (o clockOption) applyEnqueue(c *enqueueConfig) {
 }
 
 // WithClock overrides the clock used by Dispatcher or Enqueue.
-func WithClock(c core.Clock) clockOption {
+func WithClock(c core.Clock) ClockOption {
 	return clockOption{clock: c}
 }
 
@@ -120,7 +142,7 @@ func (o defaultMaxAttemptsOption) applyEnqueue(c *enqueueConfig) {
 }
 
 // WithDefaultMaxAttempts sets the fallback MaxAttempts when Delivery.MaxAttempts <= 0.
-func WithDefaultMaxAttempts(n int) defaultMaxAttemptsOption {
+func WithDefaultMaxAttempts(n int) MaxAttemptsOption {
 	return defaultMaxAttemptsOption{n: n}
 }
 
@@ -139,6 +161,31 @@ func WithBatchSize(n int) DispatcherOption {
 		if n > 0 {
 			c.batchSize = n
 		}
+	})
+}
+
+// WithConcurrency sets the maximum number of deliveries processed concurrently inside PollOnce.
+// Defaults to 10 when n <= 0.
+func WithConcurrency(n int) DispatcherOption {
+	return dispatcherOptionFunc(func(c *dispatcherConfig) {
+		if n > 0 {
+			c.concurrency = n
+		}
+	})
+}
+
+// WithErrorHandler registers a callback invoked when store operations fail during dispatch.
+// The callback may be invoked concurrently from worker goroutines.
+func WithErrorHandler(fn func(error)) DispatcherOption {
+	return dispatcherOptionFunc(func(c *dispatcherConfig) {
+		c.errorHandler = fn
+	})
+}
+
+// WithLogger sets a structured logger for reporting dispatch store errors.
+func WithLogger(logger *slog.Logger) DispatcherOption {
+	return dispatcherOptionFunc(func(c *dispatcherConfig) {
+		c.logger = logger
 	})
 }
 
@@ -317,6 +364,7 @@ type Dispatcher struct {
 	store                   core.Store
 	workerID                string
 	batchSize               int
+	concurrency             int
 	pollInterval            time.Duration
 	leaseDuration           time.Duration
 	defaultMaxAttempts      int
@@ -326,11 +374,14 @@ type Dispatcher struct {
 	httpClient              *http.Client
 	allowHTTP               bool
 	allowLoopback           bool
+	extraBlocked            []netip.Prefix
 	maxResponseBytes        int64
 	circuitFailureThreshold int
 	circuitCooldown         time.Duration
 	autoDisableThreshold    int
 	clock                   core.Clock
+	errorHandler            func(error)
+	logger                  *slog.Logger
 }
 
 // NewDispatcher constructs a Dispatcher configured by opts.
@@ -341,6 +392,7 @@ func NewDispatcher(store core.Store, opts ...DispatcherOption) (*Dispatcher, err
 
 	cfg := dispatcherConfig{
 		batchSize:               defaultBatchSize,
+		concurrency:             defaultConcurrency,
 		pollInterval:            defaultPollInterval,
 		leaseDuration:           defaultLeaseDuration,
 		defaultMaxAttempts:      defaultMaxAttempts,
@@ -362,6 +414,9 @@ func NewDispatcher(store core.Store, opts ...DispatcherOption) (*Dispatcher, err
 	if cfg.workerID == "" {
 		cfg.workerID = "webhooks-" + core.GenerateID(cfg.clock.Now())[:12]
 	}
+	if cfg.concurrency <= 0 {
+		cfg.concurrency = defaultConcurrency
+	}
 	if cfg.maxBackoff < cfg.baseBackoff {
 		cfg.maxBackoff = cfg.baseBackoff
 	}
@@ -374,13 +429,14 @@ func NewDispatcher(store core.Store, opts ...DispatcherOption) (*Dispatcher, err
 		if len(cfg.extraBlocked) > 0 {
 			clientOpts = append(clientOpts, WithBlockedCIDRs(cfg.extraBlocked...))
 		}
-		cfg.httpClient = NewSafeHTTPClient(clientOpts...)
+		cfg.httpClient = SafeClient(clientOpts...)
 	}
 
 	return &Dispatcher{
 		store:                   store,
 		workerID:                cfg.workerID,
 		batchSize:               cfg.batchSize,
+		concurrency:             cfg.concurrency,
 		pollInterval:            cfg.pollInterval,
 		leaseDuration:           cfg.leaseDuration,
 		defaultMaxAttempts:      cfg.defaultMaxAttempts,
@@ -390,11 +446,14 @@ func NewDispatcher(store core.Store, opts ...DispatcherOption) (*Dispatcher, err
 		httpClient:              cfg.httpClient,
 		allowHTTP:               cfg.allowHTTP,
 		allowLoopback:           cfg.allowLoopback,
+		extraBlocked:            slices.Clone(cfg.extraBlocked),
 		maxResponseBytes:        cfg.maxResponseBytes,
 		circuitFailureThreshold: cfg.circuitFailureThreshold,
 		circuitCooldown:         cfg.circuitCooldown,
 		autoDisableThreshold:    cfg.autoDisableThreshold,
 		clock:                   cfg.clock,
+		errorHandler:            cfg.errorHandler,
+		logger:                  cfg.logger,
 	}, nil
 }
 
@@ -423,18 +482,53 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 	}
 }
 
-// PollOnce claims up to batchSize ready deliveries and executes them once.
+// PollOnce claims up to batchSize ready deliveries and executes them with bounded concurrency.
 func (d *Dispatcher) PollOnce(ctx context.Context) (int, error) {
 	now := d.clock.Now().UTC()
 	batch, err := d.store.ClaimBatch(ctx, d.workerID, d.batchSize, d.leaseDuration, now)
 	if err != nil {
 		return 0, err
 	}
-
-	for _, delivery := range batch {
-		d.processDelivery(ctx, delivery)
+	if len(batch) == 0 {
+		return 0, nil
 	}
-	return len(batch), nil
+
+	workers := d.concurrency
+	if workers <= 0 {
+		workers = defaultConcurrency
+	}
+	if workers == 1 || len(batch) == 1 {
+		dispatched := 0
+		for _, delivery := range batch {
+			if ctx.Err() != nil {
+				break
+			}
+			dispatched++
+			d.processDelivery(ctx, delivery)
+		}
+		return dispatched, nil
+	}
+
+	sem := make(chan struct{}, min(workers, len(batch)))
+	var wg sync.WaitGroup
+	dispatched := 0
+loop:
+	for _, delivery := range batch {
+		select {
+		case <-ctx.Done():
+			break loop
+		case sem <- struct{}{}:
+		}
+		dispatched++
+		wg.Add(1)
+		go func(del core.Delivery) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			d.processDelivery(ctx, del)
+		}(delivery)
+	}
+	wg.Wait()
+	return dispatched, nil
 }
 
 // Replay resets a single dead delivery back to pending.
@@ -457,14 +551,18 @@ func (d *Dispatcher) PruneInbound(ctx context.Context, expiredBefore time.Time, 
 	return d.store.PruneInbound(ctx, expiredBefore.UTC(), limit)
 }
 
-// Prune deletes delivered deliveries and expired inbound markers older than olderThan.
+// Prune deletes delivered deliveries older than olderThan and inbound markers expired as of now.
 func (d *Dispatcher) Prune(ctx context.Context, olderThan time.Duration, limit int) (PruneResult, error) {
-	cutoff := d.clock.Now().UTC().Add(-olderThan)
-	deliveriesDeleted, err := d.store.PruneDeliveries(ctx, cutoff, limit)
+	if olderThan < 0 {
+		return PruneResult{}, errors.New("outbound: olderThan must be non-negative")
+	}
+	now := d.clock.Now().UTC()
+	deliveryCutoff := now.Add(-olderThan)
+	deliveriesDeleted, err := d.store.PruneDeliveries(ctx, deliveryCutoff, limit)
 	if err != nil {
 		return PruneResult{}, err
 	}
-	inboundDeleted, err := d.store.PruneInbound(ctx, cutoff, limit)
+	inboundDeleted, err := d.store.PruneInbound(ctx, now, limit)
 	if err != nil {
 		return PruneResult{Deliveries: deliveriesDeleted}, err
 	}
@@ -474,24 +572,60 @@ func (d *Dispatcher) Prune(ctx context.Context, olderThan time.Duration, limit i
 	}, nil
 }
 
+func (d *Dispatcher) reportError(err error) {
+	if err == nil {
+		return
+	}
+	if d.errorHandler != nil {
+		d.errorHandler(err)
+	}
+	if d.logger != nil {
+		d.logger.Warn("webhook dispatcher store error", slog.String("error", err.Error()))
+	}
+}
+
+func (d *Dispatcher) writeContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), postHTTPWriteTimeout)
+}
+
+func (d *Dispatcher) circuitDeferJitter() time.Duration {
+	if d.jitterFraction <= 0 {
+		return 0
+	}
+	return time.Duration(rand.Int64N(int64(maxCircuitDeferJitter) + 1))
+}
+
 func (d *Dispatcher) processDelivery(ctx context.Context, delivery core.Delivery) {
+	if ctx.Err() != nil {
+		return
+	}
 	now := d.clock.Now().UTC()
+	if delivery.LockedUntil != nil && !delivery.LockedUntil.After(now) {
+		return
+	}
 	if delivery.MaxAttempts <= 0 {
 		delivery.MaxAttempts = d.defaultMaxAttempts
 	}
 
 	ep, err := d.store.GetEndpoint(ctx, delivery.EndpointID)
 	if err != nil {
+		writeCtx, cancel := d.writeContext(ctx)
+		defer cancel()
 		if errors.Is(err, core.ErrEndpointNotFound) {
-			_ = d.store.MarkDead(ctx, delivery.ID, d.workerID, core.SanitizeUTF8(err.Error(), maxStoredTextBytes))
+			d.reportError(d.store.MarkDead(writeCtx, delivery.ID, d.workerID, core.SanitizeUTF8(err.Error(), maxStoredTextBytes)))
 			return
 		}
-		_ = d.store.MarkRetry(ctx, delivery.ID, d.workerID, core.SanitizeUTF8(err.Error(), maxStoredTextBytes), now.Add(d.backoffWithJitter(delivery.Attempts)))
+		d.reportError(d.store.RescheduleDeferred(writeCtx, delivery.ID, d.workerID, core.SanitizeUTF8(err.Error(), maxStoredTextBytes), now.Add(d.backoffWithJitter(delivery.Attempts))))
 		return
 	}
 
 	if ep.Status == core.EndpointDisabled {
-		_ = d.store.MarkDead(ctx, delivery.ID, d.workerID, "endpoint disabled")
+		writeCtx, cancel := d.writeContext(ctx)
+		defer cancel()
+		d.reportError(d.store.MarkDead(writeCtx, delivery.ID, d.workerID, "endpoint disabled"))
 		return
 	}
 
@@ -499,29 +633,54 @@ func (d *Dispatcher) processDelivery(ctx context.Context, delivery core.Delivery
 	switch ep.CircuitState {
 	case core.CircuitOpen:
 		if ep.CircuitOpenUntil != nil && ep.CircuitOpenUntil.After(now) {
-			_ = d.store.RescheduleDeferred(ctx, delivery.ID, d.workerID, "circuit open", ep.CircuitOpenUntil.UTC())
+			writeCtx, cancel := d.writeContext(ctx)
+			defer cancel()
+			d.reportError(d.store.RescheduleDeferred(writeCtx, delivery.ID, d.workerID, "circuit open", ep.CircuitOpenUntil.UTC().Add(d.circuitDeferJitter())))
 			return
 		}
 		acquired, probeErr := d.store.TryAcquireHalfOpenProbe(ctx, ep.ID, now, d.leaseDuration)
 		if probeErr != nil || !acquired {
-			_ = d.store.RescheduleDeferred(ctx, delivery.ID, d.workerID, "circuit half-open probe in progress", now.Add(d.leaseDuration))
+			d.reportError(probeErr)
+			writeCtx, cancel := d.writeContext(ctx)
+			defer cancel()
+			d.reportError(d.store.RescheduleDeferred(writeCtx, delivery.ID, d.workerID, "circuit half-open probe in progress", now.Add(d.leaseDuration).Add(d.circuitDeferJitter())))
 			return
 		}
 		isHalfOpenProbe = true
 	case core.CircuitHalfOpen:
 		if ep.CircuitOpenUntil != nil && ep.CircuitOpenUntil.After(now) {
-			_ = d.store.RescheduleDeferred(ctx, delivery.ID, d.workerID, "circuit half-open probe in progress", ep.CircuitOpenUntil.UTC())
+			writeCtx, cancel := d.writeContext(ctx)
+			defer cancel()
+			d.reportError(d.store.RescheduleDeferred(writeCtx, delivery.ID, d.workerID, "circuit half-open probe in progress", ep.CircuitOpenUntil.UTC().Add(d.circuitDeferJitter())))
 			return
 		}
 		acquired, probeErr := d.store.TryAcquireHalfOpenProbe(ctx, ep.ID, now, d.leaseDuration)
 		if probeErr != nil || !acquired {
-			_ = d.store.RescheduleDeferred(ctx, delivery.ID, d.workerID, "circuit half-open probe in progress", now.Add(d.leaseDuration))
+			d.reportError(probeErr)
+			writeCtx, cancel := d.writeContext(ctx)
+			defer cancel()
+			d.reportError(d.store.RescheduleDeferred(writeCtx, delivery.ID, d.workerID, "circuit half-open probe in progress", now.Add(d.leaseDuration).Add(d.circuitDeferJitter())))
 			return
 		}
 		isHalfOpenProbe = true
 	}
 
+	if ctx.Err() != nil {
+		return
+	}
+	if delivery.LockedUntil != nil && !delivery.LockedUntil.After(d.clock.Now().UTC()) {
+		return
+	}
+
 	statusCode, respBody, errMsg, durationMs, succeeded := d.executeAttempt(ctx, ep, delivery, now)
+
+	writeCtx, cancel := d.writeContext(ctx)
+	defer cancel()
+
+	if !succeeded && ctx.Err() != nil {
+		d.reportError(d.store.RescheduleDeferred(writeCtx, delivery.ID, d.workerID, "worker shutting down", d.clock.Now().UTC()))
+		return
+	}
 
 	maxAttemptRespBytes := maxStoredTextBytes
 	if d.maxResponseBytes > 0 && d.maxResponseBytes < int64(maxAttemptRespBytes) {
@@ -539,40 +698,46 @@ func (d *Dispatcher) processDelivery(ctx context.Context, delivery core.Delivery
 		DurationMs:    durationMs,
 		CreatedAt:     d.clock.Now().UTC(),
 	}
-	_ = d.store.RecordAttempt(ctx, attempt)
+	d.reportError(d.store.RecordAttempt(writeCtx, attempt))
 
 	if succeeded {
 		doneAt := d.clock.Now().UTC()
-		_ = d.store.MarkDelivered(ctx, delivery.ID, d.workerID, doneAt)
+		d.reportError(d.store.MarkDelivered(writeCtx, delivery.ID, d.workerID, doneAt))
 		if ep.ConsecutiveFailures > 0 || ep.CircuitState != core.CircuitClosed || isHalfOpenProbe {
-			_ = d.store.RecordEndpointSuccess(ctx, ep.ID, doneAt)
+			d.reportError(d.store.RecordEndpointSuccess(writeCtx, ep.ID, doneAt))
 		}
 		return
 	}
 
 	failAt := d.clock.Now().UTC()
-	_, _ = d.store.RecordEndpointFailure(
-		ctx,
-		ep.ID,
-		d.circuitFailureThreshold,
-		d.circuitCooldown,
-		d.autoDisableThreshold,
-		"consecutive failures threshold exceeded",
-		failAt,
-	)
+	policy := core.FailurePolicy{
+		FailureThreshold:     d.circuitFailureThreshold,
+		Cooldown:             d.circuitCooldown,
+		AutoDisableThreshold: d.autoDisableThreshold,
+		DisableReason:        "consecutive failures threshold exceeded",
+	}
+	_, failErr := d.store.RecordEndpointFailure(writeCtx, ep.ID, policy, failAt)
+	d.reportError(failErr)
 
 	safeErr := core.SanitizeUTF8(errMsg, maxStoredTextBytes)
 	if delivery.Attempts >= delivery.MaxAttempts {
-		_ = d.store.MarkDead(ctx, delivery.ID, d.workerID, safeErr)
+		d.reportError(d.store.MarkDead(writeCtx, delivery.ID, d.workerID, safeErr))
 		return
 	}
 
 	nextAt := failAt.Add(d.backoffWithJitter(delivery.Attempts))
-	_ = d.store.MarkRetry(ctx, delivery.ID, d.workerID, safeErr, nextAt)
+	d.reportError(d.store.MarkRetry(writeCtx, delivery.ID, d.workerID, safeErr, nextAt))
 }
 
 func (d *Dispatcher) executeAttempt(ctx context.Context, ep core.Endpoint, delivery core.Delivery, now time.Time) (statusCode int, respBody, errMsg string, durationMs int64, succeeded bool) {
-	if err := ValidateTargetURL(ep.URL, WithAllowHTTP(d.allowHTTP), WithSSRFAllowLoopback(d.allowLoopback)); err != nil {
+	ssrfOpts := []SSRFOption{
+		WithAllowHTTP(d.allowHTTP),
+		WithAllowLoopbackForTesting(d.allowLoopback),
+	}
+	if len(d.extraBlocked) > 0 {
+		ssrfOpts = append(ssrfOpts, WithBlockedCIDRs(d.extraBlocked...))
+	}
+	if err := ValidateTargetURL(ep.URL, ssrfOpts...); err != nil {
 		return 0, "", err.Error(), 0, false
 	}
 

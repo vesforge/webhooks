@@ -1,3 +1,4 @@
+// Package mysql implements core.Store using database/sql for MySQL 8+ and MariaDB 10.6+.
 package mysql
 
 import (

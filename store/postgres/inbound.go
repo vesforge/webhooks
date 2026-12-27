@@ -45,6 +45,15 @@ func (i *InboundStore) RecordIfAbsent(ctx context.Context, source, eventID strin
 	return affected > 0, nil
 }
 
+// DeleteInbound removes an inbound deduplication marker so retries can be processed again.
+func (i *InboundStore) DeleteInbound(ctx context.Context, source, eventID string) error {
+	query := fmt.Sprintf(`DELETE FROM %s WHERE source = $1 AND event_id = $2`, i.store.tableName("webhook_inbound_events"))
+	if _, err := i.store.txOrDB(ctx).ExecContext(ctx, query, source, eventID); err != nil {
+		return fmt.Errorf("postgres: delete inbound event: %w", err)
+	}
+	return nil
+}
+
 // PruneInbound deletes up to limit expired inbound records older than expiredBefore.
 func (i *InboundStore) PruneInbound(ctx context.Context, expiredBefore time.Time, limit int) (int64, error) {
 	if limit <= 0 {

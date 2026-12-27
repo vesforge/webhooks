@@ -1,6 +1,7 @@
 package outbound
 
 import (
+	"crypto/tls"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -66,6 +67,8 @@ func TestValidateIP(t *testing.T) {
 		{name: "6to4", ip: "2002:c000:0204::1", allowLoopback: true, wantErr: true},
 		{name: "6to4 relay", ip: "192.88.99.1", allowLoopback: true, wantErr: true},
 		{name: "teredo", ip: "2001:0::1", allowLoopback: true, wantErr: true},
+		{name: "orchid", ip: "2001:10::1", allowLoopback: true, wantErr: true},
+		{name: "orchidv2", ip: "2001:20::1", allowLoopback: true, wantErr: true},
 		{name: "site-local", ip: "fec0::1", allowLoopback: true, wantErr: true},
 
 		// Documentation / benchmark / reserved / broadcast
@@ -79,6 +82,8 @@ func TestValidateIP(t *testing.T) {
 		{name: "discard v6", ip: "100::1", allowLoopback: true, wantErr: true},
 		{name: "benchmark v6", ip: "2001:2::1", allowLoopback: true, wantErr: true},
 		{name: "doc v6", ip: "2001:db8::1", allowLoopback: true, wantErr: true},
+		{name: "doc v6 rfc9637", ip: "3fff::1", allowLoopback: true, wantErr: true},
+		{name: "srv6 sid rfc9602", ip: "5f00::1", allowLoopback: true, wantErr: true},
 	}
 
 	for _, tc := range tests {
@@ -104,34 +109,35 @@ func TestValidateTargetURL(t *testing.T) {
 	tests := []struct {
 		name    string
 		rawURL  string
-		opts    []SSRFPolicyOption
+		opts    []SSRFOption
 		wantErr error
 	}{
 		{name: "https valid", rawURL: "https://hooks.example.com/events"},
 		{name: "https with port", rawURL: "https://hooks.example.com:8443/events?a=1"},
 		{name: "http rejected by default", rawURL: "http://hooks.example.com/events", wantErr: ErrInvalidTargetURL},
-		{name: "http allowed with option", rawURL: "http://hooks.example.com/events", opts: []SSRFPolicyOption{WithAllowHTTP(true)}},
+		{name: "http allowed with option", rawURL: "http://hooks.example.com/events", opts: []SSRFOption{WithAllowHTTP(true)}},
 		{name: "empty url", rawURL: "", wantErr: ErrInvalidTargetURL},
 		{name: "whitespace url", rawURL: "   ", wantErr: ErrInvalidTargetURL},
 		{name: "missing host", rawURL: "https:///events", wantErr: ErrInvalidTargetURL},
 		{name: "userinfo rejected", rawURL: "https://user:pass@hooks.example.com/events", wantErr: ErrInvalidTargetURL},
 		{name: "user only rejected", rawURL: "https://user@hooks.example.com/events", wantErr: ErrInvalidTargetURL},
-		{name: "ftp scheme rejected", rawURL: "ftp://hooks.example.com/events", opts: []SSRFPolicyOption{WithAllowHTTP(true)}, wantErr: ErrInvalidTargetURL},
-		{name: "file scheme rejected", rawURL: "file:///etc/passwd", opts: []SSRFPolicyOption{WithAllowHTTP(true)}, wantErr: ErrInvalidTargetURL},
+		{name: "ftp scheme rejected", rawURL: "ftp://hooks.example.com/events", opts: []SSRFOption{WithAllowHTTP(true)}, wantErr: ErrInvalidTargetURL},
+		{name: "file scheme rejected", rawURL: "file:///etc/passwd", opts: []SSRFOption{WithAllowHTTP(true)}, wantErr: ErrInvalidTargetURL},
 		{name: "port zero rejected", rawURL: "https://hooks.example.com:0/events", wantErr: ErrInvalidTargetURL},
 		{name: "port > 65535 rejected", rawURL: "https://hooks.example.com:70000/events", wantErr: ErrInvalidTargetURL},
 		{name: "non-numeric port rejected", rawURL: "https://hooks.example.com:abc/events", wantErr: ErrInvalidTargetURL},
-		{name: "aws imds ip literal blocked", rawURL: "https://169.254.169.254/latest/meta-data", opts: []SSRFPolicyOption{WithSSRFAllowLoopback(true)}, wantErr: ErrBlockedAddress},
-		{name: "localhost blocked by default", rawURL: "https://localhost/hook", wantErr: ErrBlockedAddress},
-		{name: "sub localhost blocked by default", rawURL: "https://api.localhost/hook", wantErr: ErrBlockedAddress},
-		{name: "localhost allowed with ssrf loopback", rawURL: "https://localhost/hook", opts: []SSRFPolicyOption{WithSSRFAllowLoopback(true)}},
-		{name: "gcp metadata blocked", rawURL: "https://metadata.google.internal/computeMetadata/v1/", opts: []SSRFPolicyOption{WithSSRFAllowLoopback(true)}, wantErr: ErrBlockedAddress},
-		{name: "dot local blocked", rawURL: "https://printer.local/hook", opts: []SSRFPolicyOption{WithSSRFAllowLoopback(true)}, wantErr: ErrBlockedAddress},
-		{name: "dot internal blocked", rawURL: "https://service.internal/hook", opts: []SSRFPolicyOption{WithSSRFAllowLoopback(true)}, wantErr: ErrBlockedAddress},
-		{name: "ipv4-mapped loopback url blocked", rawURL: "https://[::ffff:127.0.0.1]/admin", wantErr: ErrBlockedAddress},
-		{name: "ipv4-translated loopback url blocked", rawURL: "https://[::ffff:0:127.0.0.1]/admin", opts: []SSRFPolicyOption{WithSSRFAllowLoopback(true)}, wantErr: ErrBlockedAddress},
-		{name: "loopback ip url blocked by default", rawURL: "https://127.0.0.1/hook", wantErr: ErrBlockedAddress},
-		{name: "loopback ip url allowed with ssrf loopback", rawURL: "https://127.0.0.1/hook", opts: []SSRFPolicyOption{WithSSRFAllowLoopback(true)}},
+		{name: "aws imds ip literal blocked", rawURL: "https://169.254.169.254/latest/meta-data", opts: []SSRFOption{WithAllowLoopbackForTesting(true)}, wantErr: ErrSSRFBlocked},
+		{name: "custom blocked cidr in ValidateTargetURL", rawURL: "https://93.184.216.34/hook", opts: []SSRFOption{WithBlockedCIDRs(netip.MustParsePrefix("93.184.216.0/24"))}, wantErr: ErrSSRFBlocked},
+		{name: "localhost blocked by default", rawURL: "https://localhost/hook", wantErr: ErrSSRFBlocked},
+		{name: "sub localhost blocked by default", rawURL: "https://api.localhost/hook", wantErr: ErrSSRFBlocked},
+		{name: "localhost allowed with loopback", rawURL: "https://localhost/hook", opts: []SSRFOption{WithAllowLoopbackForTesting(true)}},
+		{name: "gcp metadata blocked", rawURL: "https://metadata.google.internal/computeMetadata/v1/", opts: []SSRFOption{WithAllowLoopbackForTesting(true)}, wantErr: ErrSSRFBlocked},
+		{name: "dot local blocked", rawURL: "https://printer.local/hook", opts: []SSRFOption{WithAllowLoopbackForTesting(true)}, wantErr: ErrSSRFBlocked},
+		{name: "dot internal blocked", rawURL: "https://service.internal/hook", opts: []SSRFOption{WithAllowLoopbackForTesting(true)}, wantErr: ErrSSRFBlocked},
+		{name: "ipv4-mapped loopback url blocked", rawURL: "https://[::ffff:127.0.0.1]/admin", wantErr: ErrSSRFBlocked},
+		{name: "ipv4-translated loopback url blocked", rawURL: "https://[::ffff:0:127.0.0.1]/admin", opts: []SSRFOption{WithAllowLoopbackForTesting(true)}, wantErr: ErrSSRFBlocked},
+		{name: "loopback ip url blocked by default", rawURL: "https://127.0.0.1/hook", wantErr: ErrSSRFBlocked},
+		{name: "loopback ip url allowed with loopback", rawURL: "https://127.0.0.1/hook", opts: []SSRFOption{WithAllowLoopbackForTesting(true)}},
 	}
 
 	for _, tc := range tests {
@@ -168,7 +174,7 @@ func TestSafeDialerControl(t *testing.T) {
 	}
 }
 
-func TestNewSafeHTTPClient_BlocksLoopbackRedirectsAndTimeouts(t *testing.T) {
+func TestSafeClient_BlocksLoopbackRedirectsAndTimeouts(t *testing.T) {
 	var targetHits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -186,15 +192,24 @@ func TestNewSafeHTTPClient_BlocksLoopbackRedirectsAndTimeouts(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	// Verify TLS 1.2 minimum and MaxIdleConnsPerHost on SafeTransport.
+	tr := SafeTransport()
+	if tr.TLSClientConfig == nil || tr.TLSClientConfig.MinVersion != tls.VersionTLS12 {
+		t.Fatalf("expected TLS 1.2 minimum, got %+v", tr.TLSClientConfig)
+	}
+	if tr.MaxIdleConnsPerHost != 16 {
+		t.Fatalf("expected MaxIdleConnsPerHost=16, got %d", tr.MaxIdleConnsPerHost)
+	}
+
 	// Default client blocks loopback.
-	defaultClient := NewSafeHTTPClient(WithAllowHTTP(true))
+	defaultClient := SafeClient(WithAllowHTTP(true))
 	_, err := defaultClient.Get(srv.URL + "/ok")
 	if !errors.Is(err, ErrSSRFBlocked) {
 		t.Fatalf("default safe client allowed loopback, err = %v, want ErrSSRFBlocked", err)
 	}
 
 	// Custom blocked CIDR overrides loopback allowance.
-	blockedClient := NewSafeHTTPClient(
+	blockedClient := SafeClient(
 		WithAllowHTTP(true),
 		WithAllowLoopbackForTesting(true),
 		WithBlockedCIDRs(netip.MustParsePrefix("127.0.0.0/8")),
@@ -205,13 +220,18 @@ func TestNewSafeHTTPClient_BlocksLoopbackRedirectsAndTimeouts(t *testing.T) {
 	}
 
 	// Loopback-enabled client works on /ok, blocks 3xx redirects, and enforces timeouts.
-	testClient := NewSafeHTTPClient(
+	testClient := SafeClient(
 		WithAllowHTTP(true),
 		WithAllowLoopbackForTesting(true),
 		WithDialTimeout(2*time.Second),
 		WithTLSHandshakeTimeout(2*time.Second),
 		WithRequestTimeout(60*time.Millisecond),
 	)
+
+	// CheckRedirect must return bare http.ErrUseLastResponse.
+	if got := testClient.CheckRedirect(nil, nil); got != http.ErrUseLastResponse {
+		t.Fatalf("CheckRedirect returned %v, want bare http.ErrUseLastResponse", got)
+	}
 
 	resp, err := testClient.Get(srv.URL + "/ok")
 	if err != nil {
@@ -223,11 +243,12 @@ func TestNewSafeHTTPClient_BlocksLoopbackRedirectsAndTimeouts(t *testing.T) {
 	}
 
 	redirResp, err := testClient.Get(srv.URL + "/redirect")
-	if !errors.Is(err, ErrRedirectBlocked) || !errors.Is(err, http.ErrUseLastResponse) {
-		t.Fatalf("redirect err = %v, want ErrRedirectBlocked + http.ErrUseLastResponse", err)
+	if err != nil {
+		t.Fatalf("expected nil error on 302 with bare http.ErrUseLastResponse, got %v", err)
 	}
-	if redirResp == nil || redirResp.StatusCode != http.StatusFound {
-		t.Fatalf("redirect resp = %#v, want 302", redirResp)
+	_ = redirResp.Body.Close()
+	if redirResp.StatusCode != http.StatusFound {
+		t.Fatalf("redirect resp status = %d, want 302", redirResp.StatusCode)
 	}
 	if targetHits.Load() != 0 {
 		t.Fatalf("redirect target was hit %d times, want 0", targetHits.Load())

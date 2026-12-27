@@ -14,10 +14,11 @@
 ## Integration Rules
 
 1. **Always verify signatures and timestamps before deduplicating** — `inbound.Verifier` executes all cryptographic and replay checks before touching `Deduplicator`.
-2. **Never base64-decode non-Standard-Webhooks secrets** — `whsec_` base64 decoding applies only to Standard Webhooks v1; Stripe, GitHub, Shopify, and generic HMAC use literal UTF-8 secret bytes.
+2. **Always base64-decode Standard Webhooks v1 secrets** — strip an optional `whsec_` prefix and base64-decode for Standard Webhooks v1; Stripe, GitHub, Shopify, and generic HMAC use literal UTF-8 secret bytes.
 3. **Use `outbound.SafeClient` in production** — keep `AllowHTTP` and `AllowLoopbackForTesting` disabled outside local development/tests, and do not re-enable HTTP redirects on outbound delivery clients.
-4. **Pass caller transaction contexts (`core.WithTx`) to `outbound.Enqueue`** so webhook deliveries commit or roll back atomically with domain state.
-5. **Run migrations** from `migrations.PostgresFS` or `migrations.MySQLFS` before creating endpoints, enqueueing deliveries, or starting `Dispatcher.Run(ctx)`.
+4. **MySQL/MariaDB DSN requirement** — include `?parseTime=true&loc=UTC` (supported: MySQL 8+ and MariaDB 10.6+).
+5. **Pass caller transaction contexts (`core.WithTx`) to `outbound.Enqueue`** so webhook deliveries commit or roll back atomically with domain state.
+6. **Run migrations** from `migrations.PostgresFS` or `migrations.MySQLFS` before creating endpoints, enqueueing deliveries, or starting `Dispatcher.Run(ctx)`.
 
 ## Verification Commands
 

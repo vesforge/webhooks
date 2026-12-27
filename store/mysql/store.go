@@ -41,8 +41,9 @@ func WithTxExtractor(fn core.TxExtractor) Option {
 	}
 }
 
-// Store provides MySQL-backed implementations of core.EndpointStore,
-// core.DeliveryStore, core.AttemptStore, and core.InboundStore using database/sql.
+// Store provides MySQL 8+ and MariaDB 10.6+ backed implementations of core.Store
+// using database/sql. DSNs must include "?parseTime=true&loc=UTC" so DATETIME(6)
+// columns scan directly into UTC time.Time values.
 type Store struct {
 	db          *sql.DB
 	tablePrefix string
@@ -68,7 +69,7 @@ func New(db *sql.DB, opts ...Option) (*Store, error) {
 			opt(s)
 		}
 	}
-	if err := core.ValidateSQLIdentifier(s.tablePrefix); err != nil {
+	if err := core.ValidateTablePrefix(s.tablePrefix); err != nil {
 		return nil, err
 	}
 	return s, nil
@@ -128,6 +129,21 @@ func (s *Store) GetEndpoint(ctx context.Context, id string) (core.Endpoint, erro
 	return s.Endpoints().GetEndpoint(ctx, id)
 }
 
+// UpdateEndpoint delegates to Endpoints().UpdateEndpoint.
+func (s *Store) UpdateEndpoint(ctx context.Context, ep core.Endpoint) error {
+	return s.Endpoints().UpdateEndpoint(ctx, ep)
+}
+
+// RotateEndpointSecret delegates to Endpoints().RotateEndpointSecret.
+func (s *Store) RotateEndpointSecret(ctx context.Context, id, newSecret string, previousExpiresAt, now time.Time) (core.Endpoint, error) {
+	return s.Endpoints().RotateEndpointSecret(ctx, id, newSecret, previousExpiresAt, now)
+}
+
+// DeleteEndpoint delegates to Endpoints().DeleteEndpoint.
+func (s *Store) DeleteEndpoint(ctx context.Context, id string) error {
+	return s.Endpoints().DeleteEndpoint(ctx, id)
+}
+
 // ListEndpointsForEvent delegates to Endpoints().ListEndpointsForEvent.
 func (s *Store) ListEndpointsForEvent(ctx context.Context, eventType string) ([]core.Endpoint, error) {
 	return s.Endpoints().ListEndpointsForEvent(ctx, eventType)
@@ -144,8 +160,8 @@ func (s *Store) RecordEndpointSuccess(ctx context.Context, id string, now time.T
 }
 
 // RecordEndpointFailure delegates to Endpoints().RecordEndpointFailure.
-func (s *Store) RecordEndpointFailure(ctx context.Context, id string, failureThreshold int, cooldown time.Duration, autoDisableThreshold int, reason string, now time.Time) (core.Endpoint, error) {
-	return s.Endpoints().RecordEndpointFailure(ctx, id, failureThreshold, cooldown, autoDisableThreshold, reason, now)
+func (s *Store) RecordEndpointFailure(ctx context.Context, id string, policy core.FailurePolicy, now time.Time) (core.Endpoint, error) {
+	return s.Endpoints().RecordEndpointFailure(ctx, id, policy, now)
 }
 
 // TryAcquireHalfOpenProbe delegates to Endpoints().TryAcquireHalfOpenProbe.
@@ -233,6 +249,11 @@ func (s *Store) RecordIfAbsent(ctx context.Context, source, eventID string, rece
 	return s.Inbound().RecordIfAbsent(ctx, source, eventID, receivedAt, expiresAt)
 }
 
+// DeleteInbound delegates to Inbound().DeleteInbound.
+func (s *Store) DeleteInbound(ctx context.Context, source, eventID string) error {
+	return s.Inbound().DeleteInbound(ctx, source, eventID)
+}
+
 // PruneInbound delegates to Inbound().PruneInbound.
 func (s *Store) PruneInbound(ctx context.Context, expiredBefore time.Time, limit int) (int64, error) {
 	return s.Inbound().PruneInbound(ctx, expiredBefore, limit)
@@ -262,36 +283,148 @@ func (s *Store) normalizedPrefix() string {
 	return s.tablePrefix + "_"
 }
 
+func quoteIdent(ident string) string {
+	return "`" + strings.ReplaceAll(ident, "`", "``") + "`"
+}
+
 func (s *Store) tableName(base string) string {
-	return s.normalizedPrefix() + base
+	return quoteIdent(s.normalizedPrefix() + base)
 }
 
 func (s *Store) rewriteSQL(sqlText string) string {
 	prefix := s.normalizedPrefix()
-	if prefix == "" {
-		return sqlText
-	}
 	replacer := strings.NewReplacer(
 		"EXISTS webhook_endpoints ", "EXISTS "+s.tableName("webhook_endpoints")+" ",
 		"EXISTS webhook_deliveries ", "EXISTS "+s.tableName("webhook_deliveries")+" ",
 		"EXISTS webhook_delivery_attempts ", "EXISTS "+s.tableName("webhook_delivery_attempts")+" ",
 		"EXISTS webhook_inbound_events ", "EXISTS "+s.tableName("webhook_inbound_events")+" ",
-		"idx_webhook_endpoints_", "idx_"+prefix+"webhook_endpoints_",
-		"idx_webhook_deliveries_", "idx_"+prefix+"webhook_deliveries_",
-		"idx_webhook_delivery_attempts_", "idx_"+prefix+"webhook_delivery_attempts_",
-		"idx_webhook_inbound_events_", "idx_"+prefix+"webhook_inbound_events_",
 	)
-	return replacer.Replace(sqlText)
+	out := replacer.Replace(sqlText)
+	return rewriteQuotedIndexNames(out, prefix)
 }
 
+func rewriteQuotedIndexNames(sqlText, prefix string) string {
+	const needle = "idx_webhook_"
+	var b strings.Builder
+	b.Grow(len(sqlText) + 64)
+	i := 0
+	for i < len(sqlText) {
+		pos := strings.Index(sqlText[i:], needle)
+		if pos < 0 {
+			b.WriteString(sqlText[i:])
+			break
+		}
+		start := i + pos
+		b.WriteString(sqlText[i:start])
+		end := start
+		for end < len(sqlText) {
+			ch := sqlText[end]
+			isIdent := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'
+			if !isIdent {
+				break
+			}
+			end++
+		}
+		suffix := strings.TrimPrefix(sqlText[start:end], "idx_")
+		b.WriteString(quoteIdent("idx_" + prefix + suffix))
+		i = end
+	}
+	return b.String()
+}
+
+// splitStatements splits MySQL/MariaDB SQL text on top-level semicolons while respecting
+// line comments (-- and #), block comments (/* */), single/double-quoted strings, and backtick identifiers.
 func splitStatements(sqlText string) []string {
-	parts := strings.Split(sqlText, ";")
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		trimmed := strings.TrimSpace(p)
+	var (
+		out   []string
+		start int
+		n     = len(sqlText)
+	)
+	flush := func(end int) {
+		trimmed := strings.TrimSpace(sqlText[start:end])
 		if trimmed != "" {
 			out = append(out, trimmed)
 		}
+	}
+
+	for i := 0; i < n; {
+		ch := sqlText[i]
+		// Line comment: -- ...\n
+		if ch == '-' && i+1 < n && sqlText[i+1] == '-' {
+			i += 2
+			for i < n && sqlText[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		// Hash line comment: # ...\n
+		if ch == '#' {
+			i++
+			for i < n && sqlText[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		// Block comment: /* ... */
+		if ch == '/' && i+1 < n && sqlText[i+1] == '*' {
+			i += 2
+			for i+1 < n && (sqlText[i] != '*' || sqlText[i+1] != '/') {
+				i++
+			}
+			if i+1 < n {
+				i += 2
+			} else {
+				i = n
+			}
+			continue
+		}
+		// Single or double quoted string literal (handles ''/"" and backslash escapes)
+		if ch == '\'' || ch == '"' {
+			quote := ch
+			i++
+			for i < n {
+				if sqlText[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if sqlText[i] == quote {
+					if i+1 < n && sqlText[i+1] == quote {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		// Backtick identifier (`...` with `` escape)
+		if ch == '`' {
+			i++
+			for i < n {
+				if sqlText[i] == '`' {
+					if i+1 < n && sqlText[i+1] == '`' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if ch == ';' {
+			flush(i)
+			i++
+			start = i
+			continue
+		}
+		i++
+	}
+	if start < n {
+		flush(n)
 	}
 	return out
 }
@@ -323,7 +456,7 @@ func isDeadlockError(err error) bool {
 		return false
 	}
 	msg := err.Error()
-	return strings.Contains(msg, "1213") || strings.Contains(msg, "Deadlock")
+	return strings.Contains(msg, "Error 1213") || strings.Contains(msg, "SQLSTATE 40001") || strings.Contains(msg, "Deadlock")
 }
 
 func sleepWithContext(ctx context.Context, d time.Duration) error {

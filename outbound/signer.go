@@ -19,17 +19,22 @@ const whsecPrefix = "whsec_"
 var (
 	// ErrMissingDeliveryID indicates signing was attempted with an empty delivery ID.
 	ErrMissingDeliveryID = errors.New("outbound: delivery id is required for signing")
-	// ErrInvalidSecret indicates a signing secret is empty or has invalid whsec_ base64 encoding.
+	// ErrInvalidTimestamp indicates signing was attempted with a zero timestamp.
+	ErrInvalidTimestamp = errors.New("outbound: non-zero timestamp is required for signing")
+	// ErrInvalidSecret indicates a signing secret is empty or has invalid base64 encoding.
 	ErrInvalidSecret = errors.New("outbound: invalid or empty webhook signing secret")
 )
 
 // SignStandardWebhooks produces Standard Webhooks v1 headers (webhook-id,
 // webhook-timestamp, webhook-signature) signed with every supplied secret.
-// Secrets prefixed with "whsec_" are base64-decoded; all other non-empty
-// secrets are used as raw UTF-8 bytes.
+// Per the Standard Webhooks v1 specification, an optional "whsec_" prefix is
+// stripped and the remainder is always base64-decoded.
 func SignStandardWebhooks(id string, timestamp time.Time, payload []byte, secrets ...string) (http.Header, error) {
 	if id == "" {
 		return nil, ErrMissingDeliveryID
+	}
+	if timestamp.IsZero() {
+		return nil, ErrInvalidTimestamp
 	}
 	if len(secrets) == 0 {
 		return nil, ErrInvalidSecret
@@ -81,10 +86,6 @@ func decodeSigningSecret(raw string) ([]byte, error) {
 	if raw == "" {
 		return nil, ErrInvalidSecret
 	}
-	if !strings.HasPrefix(raw, whsecPrefix) {
-		return []byte(raw), nil
-	}
-
 	encoded := strings.TrimPrefix(raw, whsecPrefix)
 	if encoded == "" {
 		return nil, ErrInvalidSecret

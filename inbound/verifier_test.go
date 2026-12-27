@@ -50,6 +50,14 @@ func (s *spyDeduplicator) RecordIfAbsent(_ context.Context, source, eventID stri
 	return s.allow, nil
 }
 
+func (s *spyDeduplicator) Delete(_ context.Context, source, eventID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sources = append(s.sources, "DELETE:"+source)
+	s.ids = append(s.ids, eventID)
+	return nil
+}
+
 func (s *spyDeduplicator) callCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -113,17 +121,24 @@ func TestStandardWebhooksVerificationAndRotation(t *testing.T) {
 		t.Fatalf("unexpected VerifiedEvent: %+v", ev)
 	}
 
-	// Non-whsec_ raw UTF-8 secret fallback.
-	vRaw, err := inbound.NewStandardVerifier([]string{"plain-utf8-secret"}, inbound.WithClock(clk))
+	// Standard Webhooks v1 ALWAYS base64-decodes the secret even without the whsec_ prefix.
+	rawNoPrefix := []byte("unprefixed-base64-secret-key")
+	b64NoPrefix := base64.StdEncoding.EncodeToString(rawNoPrefix)
+	vNoPrefix, err := inbound.NewStandardWebhooks([]string{b64NoPrefix}, inbound.WithClock(clk))
 	if err != nil {
-		t.Fatalf("NewStandardVerifier raw secret error: %v", err)
+		t.Fatalf("NewStandardWebhooks base64 without prefix error: %v", err)
 	}
-	hRaw := http.Header{}
-	hRaw.Set("webhook-id", "msg_raw")
-	hRaw.Set("webhook-timestamp", fmt.Sprintf("%d", now.Unix()))
-	hRaw.Set("webhook-signature", signStandard([]byte("plain-utf8-secret"), "msg_raw", now.Unix(), body))
-	if _, err := vRaw.Verify(context.Background(), hRaw, body); err != nil {
-		t.Fatalf("Verify raw UTF-8 secret error: %v", err)
+	hNoPrefix := http.Header{}
+	hNoPrefix.Set("webhook-id", "msg_raw")
+	hNoPrefix.Set("webhook-timestamp", fmt.Sprintf("%d", now.Unix()))
+	hNoPrefix.Set("webhook-signature", signStandard(rawNoPrefix, "msg_raw", now.Unix(), body))
+	if _, err := vNoPrefix.Verify(context.Background(), hNoPrefix, body); err != nil {
+		t.Fatalf("Verify base64 secret without whsec_ prefix error: %v", err)
+	}
+
+	// Non-base64 secret without whsec_ prefix must be rejected.
+	if _, err := inbound.NewStandardWebhooks([]string{"plain-utf8-secret!"}); !errors.Is(err, inbound.ErrInvalidSecret) {
+		t.Fatalf("expected ErrInvalidSecret for non-base64 Standard Webhooks secret, got %v", err)
 	}
 
 	// Tolerance checks (past & future) and WithDisableTimestampCheck.
@@ -212,9 +227,9 @@ func TestStripeUsesLiteralWhsecSecretWithoutBase64Decoding(t *testing.T) {
 	stripeSecret := "whsec_YWJjZGVmZ2g="
 	rotatedSecret := "whsec_test_rotated_secret"
 
-	v, err := inbound.NewStripeVerifier([]string{rotatedSecret, stripeSecret}, inbound.WithClock(clk))
+	v, err := inbound.NewStripe([]string{rotatedSecret, stripeSecret}, inbound.WithClock(clk))
 	if err != nil {
-		t.Fatalf("NewStripeVerifier error: %v", err)
+		t.Fatalf("NewStripe error: %v", err)
 	}
 
 	body := []byte(`{"id":"evt_stripe_1","type":"payment_intent.succeeded"}`)
@@ -247,9 +262,7 @@ func TestStripeUsesLiteralWhsecSecretWithoutBase64Decoding(t *testing.T) {
 	vWithID, err := inbound.NewStripe([]string{stripeSecret},
 		inbound.WithClock(clk),
 		inbound.WithTolerance(time.Minute),
-		inbound.WithIDExtractor(func(_ http.Header, _ []byte) string {
-			return "evt_stripe_1"
-		}),
+		inbound.WithIDExtractor(inbound.StripeJSONIDExtractor),
 	)
 	if err != nil {
 		t.Fatalf("NewStripe error: %v", err)
@@ -257,6 +270,27 @@ func TestStripeUsesLiteralWhsecSecretWithoutBase64Decoding(t *testing.T) {
 	ev, err = vWithID.Verify(context.Background(), headers, body)
 	if err != nil || ev.ID != "evt_stripe_1" {
 		t.Fatalf("expected extracted Stripe ID evt_stripe_1, got (%+v, %v)", ev, err)
+	}
+
+	// Fail-fast: Stripe with deduplicator but no IDHeader/IDExtractor is rejected.
+	dedup := inbound.NewMemoryDeduplicator(inbound.WithMemoryDedupClock(clk))
+	if _, err := inbound.NewStripe([]string{stripeSecret}, inbound.WithDeduplicator(dedup)); !errors.Is(err, inbound.ErrMissingWebhookID) {
+		t.Fatalf("expected ErrMissingWebhookID fail-fast for Stripe dedup without extractor, got %v", err)
+	}
+	// Stripe with dedup and StripeJSONIDExtractor returns ErrMissingWebhookID on body missing "id".
+	vStripeDedup, err := inbound.NewStripe([]string{stripeSecret},
+		inbound.WithClock(clk),
+		inbound.WithIDExtractor(inbound.StripeJSONIDExtractor),
+		inbound.WithDeduplicator(dedup),
+	)
+	if err != nil {
+		t.Fatalf("NewStripe with StripeJSONIDExtractor error: %v", err)
+	}
+	noIDBody := []byte(`{"type":"ping"}`)
+	noIDHdr := http.Header{}
+	noIDHdr.Set("Stripe-Signature", fmt.Sprintf("t=%d,v1=%s", ts, signStripe(stripeSecret, ts, noIDBody)))
+	if _, err := vStripeDedup.Verify(context.Background(), noIDHdr, noIDBody); !errors.Is(err, inbound.ErrMissingWebhookID) {
+		t.Fatalf("expected ErrMissingWebhookID when JSON body lacks id, got %v", err)
 	}
 
 	expired := http.Header{}
@@ -270,9 +304,9 @@ func TestGitHubAndShopifyVerification(t *testing.T) {
 	body := []byte(`{"action":"opened"}`)
 
 	// GitHub with multi-secret rotation.
-	gh, err := inbound.NewGitHubVerifier([]string{"gh_new", "gh_old"})
+	gh, err := inbound.NewGitHub([]string{"gh_new", "gh_old"})
 	if err != nil {
-		t.Fatalf("NewGitHubVerifier error: %v", err)
+		t.Fatalf("NewGitHub error: %v", err)
 	}
 	ghHeaders := http.Header{}
 	ghHeaders.Set("X-Hub-Signature-256", signGitHub("gh_old", body))
@@ -293,9 +327,9 @@ func TestGitHubAndShopifyVerification(t *testing.T) {
 
 	// Shopify with literal whsec_ secret (must NOT base64-decode).
 	shopifySecret := "whsec_c2hvcGlmeV9zZWNyZXQ="
-	sh, err := inbound.NewShopifyVerifier([]string{shopifySecret})
+	sh, err := inbound.NewShopify([]string{shopifySecret})
 	if err != nil {
-		t.Fatalf("NewShopifyVerifier error: %v", err)
+		t.Fatalf("NewShopify error: %v", err)
 	}
 	shHeaders := http.Header{}
 	shHeaders.Set("X-Shopify-Hmac-Sha256", signShopify(shopifySecret, body))
@@ -341,9 +375,9 @@ func TestGenericHMACVerification(t *testing.T) {
 		TimestampFormat: "unix",
 		SignedTemplate:  "timestamp.body",
 	}
-	v, err := inbound.NewHMACVerifier(cfg, []string{secret}, inbound.WithClock(clk), inbound.WithTolerance(2*time.Minute))
+	v, err := inbound.NewHMAC(cfg, []string{secret}, inbound.WithClock(clk), inbound.WithTolerance(2*time.Minute))
 	if err != nil {
-		t.Fatalf("NewHMACVerifier error: %v", err)
+		t.Fatalf("NewHMAC error: %v", err)
 	}
 
 	ts := now.Unix()

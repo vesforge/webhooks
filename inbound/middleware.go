@@ -124,9 +124,51 @@ func Middleware(v *Verifier, opts ...MiddlewareOption) func(http.Handler) http.H
 			}
 
 			ctx := WithVerifiedEvent(r.Context(), ev)
-			next.ServeHTTP(w, r.WithContext(ctx))
+			rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+			var panicked bool
+			defer func() {
+				if recVal := recover(); recVal != nil {
+					panicked = true
+					_ = v.ReleaseDedup(r.Context(), ev.ID)
+					panic(recVal)
+				}
+				if !panicked && rec.status >= http.StatusInternalServerError {
+					_ = v.ReleaseDedup(r.Context(), ev.ID)
+				}
+			}()
+			next.ServeHTTP(rec, r.WithContext(ctx))
 		})
 	}
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status      int
+	wroteHeader bool
+}
+
+func (s *statusRecorder) WriteHeader(code int) {
+	if code >= 100 && code < 200 {
+		s.ResponseWriter.WriteHeader(code)
+		return
+	}
+	if !s.wroteHeader {
+		s.status = code
+		s.wroteHeader = true
+	}
+	s.ResponseWriter.WriteHeader(code)
+}
+
+func (s *statusRecorder) Write(p []byte) (int, error) {
+	if !s.wroteHeader {
+		s.status = http.StatusOK
+		s.wroteHeader = true
+	}
+	return s.ResponseWriter.Write(p)
+}
+
+func (s *statusRecorder) Unwrap() http.ResponseWriter {
+	return s.ResponseWriter
 }
 
 // Middleware returns net/http middleware bound to v.
@@ -143,7 +185,8 @@ func httpStatusForVerifyError(err error) int {
 	case errors.Is(err, ErrMissingSignature),
 		errors.Is(err, ErrMissingTimestamp),
 		errors.Is(err, ErrInvalidTimestamp),
-		errors.Is(err, ErrMissingWebhookID):
+		errors.Is(err, ErrMissingWebhookID),
+		errors.Is(err, ErrInvalidWebhookID):
 		return http.StatusBadRequest
 	case errors.Is(err, ErrInvalidSignature),
 		errors.Is(err, ErrTimestampExpired):

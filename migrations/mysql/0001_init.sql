@@ -35,7 +35,8 @@ CREATE TABLE IF NOT EXISTS webhook_deliveries (
     INDEX idx_webhook_deliveries_pending (status, available_at, id),
     INDEX idx_webhook_deliveries_processing (status, locked_until, id),
     INDEX idx_webhook_deliveries_delivered (status, delivered_at),
-    INDEX idx_webhook_deliveries_endpoint (endpoint_id, status)
+    INDEX idx_webhook_deliveries_endpoint (endpoint_id, status, created_at, id),
+    INDEX idx_webhook_deliveries_status_created (status, created_at, id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS webhook_delivery_attempts (
@@ -48,7 +49,7 @@ CREATE TABLE IF NOT EXISTS webhook_delivery_attempts (
     error_message  TEXT NOT NULL,
     duration_ms    BIGINT NOT NULL DEFAULT 0,
     created_at     DATETIME(6) NOT NULL,
-    INDEX idx_webhook_delivery_attempts_delivery (delivery_id, attempt_number, created_at)
+    INDEX idx_webhook_delivery_attempts_delivery (delivery_id, created_at, attempt_number, id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS webhook_inbound_events (

@@ -1,6 +1,7 @@
 package outbound
 
 import (
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -16,14 +17,14 @@ import (
 var (
 	// ErrSSRFBlocked indicates a target IP address is disallowed by SSRF policy.
 	ErrSSRFBlocked = errors.New("outbound: target IP address is blocked by SSRF policy")
-	// ErrBlockedAddress is an alias for ErrSSRFBlocked.
-	ErrBlockedAddress = ErrSSRFBlocked
 	// ErrInvalidTargetURL indicates an outbound webhook URL failed validation.
 	ErrInvalidTargetURL = errors.New("outbound: invalid webhook target URL")
 	// ErrRedirectBlocked indicates an outbound delivery attempted to follow an HTTP redirect.
 	ErrRedirectBlocked = errors.New("outbound: HTTP redirects are disabled for webhook delivery")
 )
 
+// Note: IPv4-mapped IPv6 addresses (::ffff:0:0/96) are normalized via netip.Addr.Unmap()
+// before checking this table, so IPv4 rules below cover them directly.
 var blockedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"),          // Unspecified / "this" network
 	netip.MustParsePrefix("10.0.0.0/8"),         // RFC1918 private
@@ -43,15 +44,18 @@ var blockedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("255.255.255.255/32"), // Limited broadcast
 	netip.MustParsePrefix("::/96"),              // Deprecated IPv4-compatible IPv6
 	netip.MustParsePrefix("::1/128"),            // IPv6 loopback
-	netip.MustParsePrefix("::ffff:0:0/96"),      // IPv4-mapped IPv6 prefix
 	netip.MustParsePrefix("::ffff:0:0:0/96"),    // RFC 2765 IPv4-translated IPv6 (::ffff:0:w.x.y.z)
 	netip.MustParsePrefix("64:ff9b::/96"),       // NAT64 well-known prefix
 	netip.MustParsePrefix("64:ff9b:1::/48"),     // NAT64 local-use prefix
 	netip.MustParsePrefix("100::/64"),           // Discard-only prefix
 	netip.MustParsePrefix("2001::/32"),          // Teredo
 	netip.MustParsePrefix("2001:2::/48"),        // Benchmarking
+	netip.MustParsePrefix("2001:10::/28"),       // ORCHID (deprecated, RFC 4843)
+	netip.MustParsePrefix("2001:20::/28"),       // ORCHIDv2 (RFC 7343)
 	netip.MustParsePrefix("2001:db8::/32"),      // Documentation
 	netip.MustParsePrefix("2002::/16"),          // 6to4
+	netip.MustParsePrefix("3fff::/20"),          // Documentation (RFC 9637)
+	netip.MustParsePrefix("5f00::/16"),          // SRv6 SIDs (RFC 9602)
 	netip.MustParsePrefix("fc00::/7"),           // Unique Local Addresses (incl. fd00:ec2::254)
 	netip.MustParsePrefix("fe80::/10"),          // IPv6 link-local unicast
 	netip.MustParsePrefix("fec0::/10"),          // Deprecated site-local
@@ -61,11 +65,21 @@ var blockedPrefixes = []netip.Prefix{
 type ssrfPolicy struct {
 	allowHTTP     bool
 	allowLoopback bool
+	extraBlocked  []netip.Prefix
 }
 
-// SSRFPolicyOption configures URL validation rules for ValidateTargetURL.
-type SSRFPolicyOption interface {
+// SSRFOption configures SSRF policy rules across ValidateTargetURL, SafeTransport,
+// SafeClient, and Dispatcher.
+type SSRFOption interface {
+	ClientOption
+	DispatcherOption
 	applySSRFPolicy(*ssrfPolicy)
+}
+
+// TimeoutOption configures request timeouts across SafeClient and Dispatcher.
+type TimeoutOption interface {
+	ClientOption
+	DispatcherOption
 }
 
 type clientConfig struct {
@@ -77,7 +91,7 @@ type clientConfig struct {
 	tlsHandshakeTimeout time.Duration
 }
 
-// ClientOption configures SafeTransport and NewSafeHTTPClient.
+// ClientOption configures SafeTransport and SafeClient.
 type ClientOption interface {
 	applyClient(*clientConfig)
 }
@@ -106,7 +120,7 @@ func (o allowHTTPOption) applyDispatcher(d *dispatcherConfig) {
 
 // WithAllowHTTP permits plain http:// target URLs in addition to https://.
 // Production deployments should leave this disabled.
-func WithAllowHTTP(allow bool) allowHTTPOption {
+func WithAllowHTTP(allow bool) SSRFOption {
 	return allowHTTPOption{allow: allow}
 }
 
@@ -128,17 +142,16 @@ func (o allowLoopbackOption) applyDispatcher(d *dispatcherConfig) {
 
 // WithAllowLoopbackForTesting permits connections to loopback addresses (127.0.0.0/8, ::1).
 // All other private, link-local, metadata, CGNAT, multicast, and reserved ranges remain blocked.
-func WithAllowLoopbackForTesting(allow bool) allowLoopbackOption {
-	return allowLoopbackOption{allow: allow}
-}
-
-// WithSSRFAllowLoopback permits loopback hostnames and IP literals in ValidateTargetURL.
-func WithSSRFAllowLoopback(allow bool) SSRFPolicyOption {
+func WithAllowLoopbackForTesting(allow bool) SSRFOption {
 	return allowLoopbackOption{allow: allow}
 }
 
 type blockedCIDRsOption struct {
 	prefixes []netip.Prefix
+}
+
+func (o blockedCIDRsOption) applySSRFPolicy(p *ssrfPolicy) {
+	p.extraBlocked = append(p.extraBlocked, o.prefixes...)
 }
 
 func (o blockedCIDRsOption) applyClient(c *clientConfig) {
@@ -149,8 +162,8 @@ func (o blockedCIDRsOption) applyDispatcher(d *dispatcherConfig) {
 	d.extraBlocked = append(d.extraBlocked, o.prefixes...)
 }
 
-// WithBlockedCIDRs appends additional CIDR prefixes to block at dial time.
-func WithBlockedCIDRs(prefixes ...netip.Prefix) blockedCIDRsOption {
+// WithBlockedCIDRs appends additional CIDR prefixes to block during URL validation and dialing.
+func WithBlockedCIDRs(prefixes ...netip.Prefix) SSRFOption {
 	copied := make([]netip.Prefix, len(prefixes))
 	copy(copied, prefixes)
 	return blockedCIDRsOption{prefixes: copied}
@@ -173,7 +186,7 @@ func (o requestTimeoutOption) applyDispatcher(d *dispatcherConfig) {
 }
 
 // WithRequestTimeout sets the overall HTTP request timeout.
-func WithRequestTimeout(d time.Duration) requestTimeoutOption {
+func WithRequestTimeout(d time.Duration) TimeoutOption {
 	return requestTimeoutOption{d: d}
 }
 
@@ -204,8 +217,8 @@ func defaultClientConfig() clientConfig {
 }
 
 // ValidateTargetURL validates that rawURL is a well-formed HTTP(S) webhook destination
-// without embedded userinfo, empty hosts, invalid ports, or disallowed schemes.
-func ValidateTargetURL(rawURL string, opts ...SSRFPolicyOption) error {
+// without embedded userinfo, empty hosts, invalid ports, or disallowed schemes/addresses.
+func ValidateTargetURL(rawURL string, opts ...SSRFOption) error {
 	var policy ssrfPolicy
 	for _, opt := range opts {
 		if opt != nil {
@@ -251,13 +264,13 @@ func ValidateTargetURL(rawURL string, opts ...SSRFPolicyOption) error {
 
 	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
 	if ip, err := netip.ParseAddr(host); err == nil {
-		if err := ValidateIP(ip, policy.allowLoopback); err != nil {
+		if err := validateIP(ip, policy.allowLoopback, policy.extraBlocked); err != nil {
 			return err
 		}
 	} else if !policy.allowLoopback && (host == "localhost" || strings.HasSuffix(host, ".localhost")) {
-		return fmt.Errorf("%w: blocked host %q", ErrBlockedAddress, host)
+		return fmt.Errorf("%w: blocked host %q", ErrSSRFBlocked, host)
 	} else if host == "metadata.google.internal" || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
-		return fmt.Errorf("%w: blocked host %q", ErrBlockedAddress, host)
+		return fmt.Errorf("%w: blocked host %q", ErrSSRFBlocked, host)
 	}
 
 	return nil
@@ -336,7 +349,7 @@ func safeDialerControl(allowLoopback bool, extraBlocked []netip.Prefix) func(net
 }
 
 // SafeTransport constructs an *http.Transport with SSRF dial-time IP validation,
-// disabled proxy resolution, and bounded dial/TLS/header timeouts.
+// disabled proxy resolution, TLS 1.2 minimum, and bounded dial/TLS/header timeouts.
 func SafeTransport(opts ...ClientOption) *http.Transport {
 	cfg := defaultClientConfig()
 	for _, opt := range opts {
@@ -355,7 +368,9 @@ func SafeTransport(opts ...ClientOption) *http.Transport {
 		Proxy:                 nil,
 		DialContext:           dialer.DialContext,
 		ForceAttemptHTTP2:     true,
+		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
 		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   16,
 		IdleConnTimeout:       30 * time.Second,
 		TLSHandshakeTimeout:   cfg.tlsHandshakeTimeout,
 		ResponseHeaderTimeout: cfg.requestTimeout,
@@ -363,9 +378,9 @@ func SafeTransport(opts ...ClientOption) *http.Transport {
 	}
 }
 
-// NewSafeHTTPClient constructs an *http.Client using SafeTransport and disabled
-// HTTP redirect following (returning ErrRedirectBlocked and http.ErrUseLastResponse).
-func NewSafeHTTPClient(opts ...ClientOption) *http.Client {
+// SafeClient constructs an *http.Client using SafeTransport and disabled
+// HTTP redirect following (CheckRedirect returns http.ErrUseLastResponse).
+func SafeClient(opts ...ClientOption) *http.Client {
 	cfg := defaultClientConfig()
 	for _, opt := range opts {
 		if opt != nil {
@@ -377,12 +392,7 @@ func NewSafeHTTPClient(opts ...ClientOption) *http.Client {
 		Transport: SafeTransport(opts...),
 		Timeout:   cfg.requestTimeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return errors.Join(ErrRedirectBlocked, http.ErrUseLastResponse)
+			return http.ErrUseLastResponse
 		},
 	}
-}
-
-// SafeClient is an alias for NewSafeHTTPClient.
-func SafeClient(opts ...ClientOption) *http.Client {
-	return NewSafeHTTPClient(opts...)
 }

@@ -49,11 +49,11 @@ func TestVerifyRequestMaxBytesAndBodyRestoration(t *testing.T) {
 		t.Fatalf("expected restored r.Body=%q, got %q (err=%v)", smallBody, reread, err)
 	}
 
-	// Oversized body with w == nil returns ErrPayloadTooLarge / ErrBodyTooLarge.
+	// Oversized body with w == nil returns ErrPayloadTooLarge.
 	bigBody := bytes.Repeat([]byte("a"), 64)
 	reqBigNil := httptest.NewRequest(http.MethodPost, "/webhooks", bytes.NewReader(bigBody))
-	if _, err := v.VerifyRequest(nil, reqBigNil); !errors.Is(err, inbound.ErrPayloadTooLarge) || !errors.Is(err, inbound.ErrBodyTooLarge) {
-		t.Fatalf("expected ErrPayloadTooLarge/ErrBodyTooLarge with w==nil, got %v", err)
+	if _, err := v.VerifyRequest(nil, reqBigNil); !errors.Is(err, inbound.ErrPayloadTooLarge) {
+		t.Fatalf("expected ErrPayloadTooLarge with w==nil, got %v", err)
 	}
 
 	// Oversized body with non-nil ResponseRecorder returns ErrPayloadTooLarge.
@@ -195,5 +195,97 @@ func TestMiddlewareStatusCodesContextAndDuplicateHandling(t *testing.T) {
 	var nilCtx context.Context
 	if _, ok := inbound.VerifiedEventFromContext(nilCtx); ok {
 		t.Fatalf("expected false from nil context")
+	}
+}
+
+func TestMiddlewareReleasesDedupOn5xxAndPanic(t *testing.T) {
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	clk := fixedClock{now: now}
+	rawSecret := []byte("0123456789abcdef0123456789abcdef")
+	whsec := "whsec_" + base64.StdEncoding.EncodeToString(rawSecret)
+	dedup := inbound.NewMemoryDeduplicator(inbound.WithMemoryDedupClock(clk), inbound.WithMaxEntries(10))
+
+	v, err := inbound.NewStandardWebhooks(
+		[]string{whsec},
+		inbound.WithClock(clk),
+		inbound.WithDeduplicator(dedup),
+	)
+	if err != nil {
+		t.Fatalf("NewStandardWebhooks error: %v", err)
+	}
+
+	body := []byte(`{"id":"evt_retry"}`)
+	newSignedReq := func(id string) *http.Request {
+		r := httptest.NewRequest(http.MethodPost, "/hook", bytes.NewReader(body))
+		r.Header.Set("webhook-id", id)
+		r.Header.Set("webhook-timestamp", fmt.Sprintf("%d", now.Unix()))
+		r.Header.Set("webhook-signature", signStandard(rawSecret, id, now.Unix(), body))
+		return r
+	}
+
+	// 5xx releases dedup marker so retry succeeds.
+	calls := 0
+	h500 := v.Middleware()(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		if calls == 1 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	rec1 := httptest.NewRecorder()
+	h500.ServeHTTP(rec1, newSignedReq("evt_500_release"))
+	if rec1.Code != http.StatusInternalServerError || calls != 1 {
+		t.Fatalf("first call expected 500, got %d (calls=%d)", rec1.Code, calls)
+	}
+	rec2 := httptest.NewRecorder()
+	h500.ServeHTTP(rec2, newSignedReq("evt_500_release"))
+	if rec2.Code != http.StatusOK || calls != 2 {
+		t.Fatalf("retry after 500 expected 200 and calls=2, got status=%d calls=%d", rec2.Code, calls)
+	}
+
+	// Panic releases dedup marker and re-panics.
+	panicCalls := 0
+	hPanic := v.Middleware()(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		panicCalls++
+		if panicCalls == 1 {
+			panic("boom")
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		hPanic.ServeHTTP(httptest.NewRecorder(), newSignedReq("evt_panic_release"))
+	}()
+	if recovered != "boom" {
+		t.Fatalf("expected re-panic 'boom', got %v", recovered)
+	}
+	rec3 := httptest.NewRecorder()
+	hPanic.ServeHTTP(rec3, newSignedReq("evt_panic_release"))
+	if rec3.Code != http.StatusOK || panicCalls != 2 {
+		t.Fatalf("retry after panic expected 200 and panicCalls=2, got status=%d panicCalls=%d", rec3.Code, panicCalls)
+	}
+
+	// Informational 1xx header followed by 500 must still release dedup marker.
+	infoCalls := 0
+	hInfo := v.Middleware()(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		infoCalls++
+		w.WriteHeader(http.StatusEarlyHints)
+		if infoCalls == 1 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	recInfo1 := httptest.NewRecorder()
+	hInfo.ServeHTTP(recInfo1, newSignedReq("evt_103_then_500"))
+	if infoCalls != 1 {
+		t.Fatalf("first 103->500 call expected infoCalls=1, got %d", infoCalls)
+	}
+	recInfo2 := httptest.NewRecorder()
+	hInfo.ServeHTTP(recInfo2, newSignedReq("evt_103_then_500"))
+	if infoCalls != 2 {
+		t.Fatalf("retry after 103->500 expected dedup release and infoCalls=2, got %d", infoCalls)
 	}
 }

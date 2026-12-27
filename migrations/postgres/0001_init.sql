@@ -49,7 +49,10 @@ CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_delivered
     WHERE status = 'delivered';
 
 CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_endpoint
-    ON webhook_deliveries (endpoint_id, status);
+    ON webhook_deliveries (endpoint_id, status, created_at, id);
+
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_status_created
+    ON webhook_deliveries (status, created_at, id);
 
 CREATE TABLE IF NOT EXISTS webhook_delivery_attempts (
     id             VARCHAR(64) PRIMARY KEY,
@@ -64,7 +67,7 @@ CREATE TABLE IF NOT EXISTS webhook_delivery_attempts (
 );
 
 CREATE INDEX IF NOT EXISTS idx_webhook_delivery_attempts_delivery
-    ON webhook_delivery_attempts (delivery_id, attempt_number, created_at);
+    ON webhook_delivery_attempts (delivery_id, created_at, attempt_number, id);
 
 CREATE TABLE IF NOT EXISTS webhook_inbound_events (
     source      VARCHAR(128) NOT NULL,

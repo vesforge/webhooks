@@ -46,7 +46,7 @@ go run . migrate
 go run . webhooks:dispatch
 go run . webhooks:replay -endpoint ep_123 -enable-endpoint
 go run . webhooks:replay -id dlv_456
-go run . webhooks:prune
+go run . webhooks:prune -older-than 168h -limit 1000
 ```
 
 ### 2. Transactional Outbound Enqueue
@@ -79,7 +79,9 @@ route.Middleware(webhooks.VerifyWebhook{
 })
 ```
 
-Supported verification schemes: `inbound.SchemeStandardWebhooks` (default), `inbound.SchemeStripe`, `inbound.SchemeGitHub`, `inbound.SchemeShopify`, and `inbound.SchemeHMAC` (with `HMACConfig`).
+Supported verification schemes: `inbound.SchemeStandardWebhooks` (default; optional `whsec_` prefix, always base64-decoded), `inbound.SchemeStripe` (auto-wires `inbound.StripeJSONIDExtractor` when `Deduplicate: true` and neither `IDHeader` nor `IDExtractor` is set), `inbound.SchemeGitHub`, `inbound.SchemeShopify`, and `inbound.SchemeHMAC` (with `HMACConfig`).
+
+Downstream handlers returning HTTP 5xx or panicking automatically release the deduplication marker so sender retries succeed.
 
 ### 4. Direct Store Resolution
 

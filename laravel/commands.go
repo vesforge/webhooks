@@ -129,6 +129,16 @@ func (cmd *replayCommand) Flags(flags *flag.FlagSet) {
 }
 
 func (cmd *replayCommand) Run(ctx context.Context, c *console.Console) error {
+	id := strings.TrimSpace(cmd.deliveryID)
+	endpointID := strings.TrimSpace(cmd.endpointID)
+
+	if id != "" && endpointID != "" {
+		return errors.New("webhooks:replay: -id and -endpoint are mutually exclusive")
+	}
+	if cmd.enableEndpoint && id == "" && endpointID == "" {
+		return errors.New("webhooks:replay: -enable-endpoint requires either -id or -endpoint")
+	}
+
 	store := cmd.storeOverride
 	if store == nil {
 		var err error
@@ -144,9 +154,6 @@ func (cmd *replayCommand) Run(ctx context.Context, c *console.Console) error {
 	}
 	now := clk.Now().UTC()
 
-	id := strings.TrimSpace(cmd.deliveryID)
-	endpointID := strings.TrimSpace(cmd.endpointID)
-
 	if cmd.enableEndpoint && endpointID != "" {
 		if err := store.EnableEndpoint(ctx, endpointID, now); err != nil {
 			return err
@@ -154,12 +161,12 @@ func (cmd *replayCommand) Run(ctx context.Context, c *console.Console) error {
 	}
 
 	if id != "" {
-		if cmd.enableEndpoint && endpointID == "" {
-			del, found, err := lookupDelivery(ctx, store, id)
+		if cmd.enableEndpoint {
+			del, err := store.GetDelivery(ctx, id)
 			if err != nil {
 				return err
 			}
-			if found && del.EndpointID != "" && (del.Status == "" || del.Status == core.DeliveryDead) {
+			if del.EndpointID != "" && (del.Status == "" || del.Status == core.DeliveryDead) {
 				if err := store.EnableEndpoint(ctx, del.EndpointID, now); err != nil {
 					return err
 				}
@@ -205,44 +212,9 @@ func (cmd *replayCommand) Run(ctx context.Context, c *console.Console) error {
 	return nil
 }
 
-type ctxDeliveryGetter interface {
-	GetDelivery(ctx context.Context, id string) (core.Delivery, error)
-}
-
-type memDeliveryGetter interface {
-	GetDelivery(id string) (core.Delivery, bool)
-}
-
-type ctxDeliveryLister interface {
-	ListDeliveries(ctx context.Context, filter core.DeliveryFilter) ([]core.Delivery, error)
-}
-
-type memDeliveryLister interface {
-	ListDeliveries(filter core.DeliveryFilter) []core.Delivery
-}
-
-func lookupDelivery(ctx context.Context, store core.Store, deliveryID string) (core.Delivery, bool, error) {
-	switch g := store.(type) {
-	case ctxDeliveryGetter:
-		d, err := g.GetDelivery(ctx, deliveryID)
-		if err != nil {
-			return core.Delivery{}, false, err
-		}
-		return d, true, nil
-	case memDeliveryGetter:
-		d, ok := g.GetDelivery(deliveryID)
-		if !ok {
-			return core.Delivery{}, false, core.ErrDeliveryNotFound
-		}
-		return d, true, nil
-	default:
-		return core.Delivery{}, false, nil
-	}
-}
-
 func lookupDisabledEndpointForDelivery(ctx context.Context, store core.Store, deliveryID string) string {
-	del, ok, err := lookupDelivery(ctx, store, deliveryID)
-	if err != nil || !ok || del.EndpointID == "" {
+	del, err := store.GetDelivery(ctx, deliveryID)
+	if err != nil || del.EndpointID == "" {
 		return ""
 	}
 	ep, err := store.GetEndpoint(ctx, del.EndpointID)
@@ -253,21 +225,11 @@ func lookupDisabledEndpointForDelivery(ctx context.Context, store core.Store, de
 }
 
 func findDisabledEndpointsForDeadDeliveries(ctx context.Context, store core.Store, limit int) []string {
-	filter := core.DeliveryFilter{
+	dead, err := store.ListDeliveries(ctx, core.DeliveryFilter{
 		Status: core.DeliveryDead,
 		Limit:  limit,
-	}
-	var dead []core.Delivery
-	switch l := store.(type) {
-	case ctxDeliveryLister:
-		items, err := l.ListDeliveries(ctx, filter)
-		if err != nil {
-			return nil
-		}
-		dead = items
-	case memDeliveryLister:
-		dead = l.ListDeliveries(filter)
-	default:
+	})
+	if err != nil {
 		return nil
 	}
 
@@ -291,6 +253,8 @@ func findDisabledEndpointsForDeadDeliveries(ctx context.Context, store core.Stor
 
 type pruneCommand struct {
 	cfg           Config
+	limit         int
+	olderThan     time.Duration
 	storeOverride core.Store
 	clock         core.Clock
 }
@@ -301,7 +265,32 @@ func (*pruneCommand) Description() string {
 	return "Prune delivered webhook deliveries and expired inbound deduplication records"
 }
 
+func (cmd *pruneCommand) Flags(flags *flag.FlagSet) {
+	defaultAge := cmd.cfg.PruneAfter
+	if defaultAge <= 0 {
+		defaultAge = defaultPruneAfter
+	}
+	flags.IntVar(&cmd.limit, "limit", defaultPruneLimit, "Maximum rows deleted per batch")
+	flags.DurationVar(&cmd.olderThan, "older-than", defaultAge, "Delete delivered deliveries older than this duration")
+}
+
 func (cmd *pruneCommand) Run(ctx context.Context, c *console.Console) error {
+	olderThan := cmd.olderThan
+	if olderThan < 0 {
+		return errors.New("webhooks:prune: -older-than must be non-negative")
+	}
+	if olderThan == 0 {
+		olderThan = cmd.cfg.PruneAfter
+		if olderThan <= 0 {
+			olderThan = defaultPruneAfter
+		}
+	}
+
+	limit := cmd.limit
+	if limit <= 0 {
+		limit = defaultPruneLimit
+	}
+
 	store := cmd.storeOverride
 	if store == nil {
 		var err error
@@ -315,21 +304,38 @@ func (cmd *pruneCommand) Run(ctx context.Context, c *console.Console) error {
 	if clk == nil {
 		clk = core.RealClock{}
 	}
-	pruneAfter := cmd.cfg.PruneAfter
-	if pruneAfter <= 0 {
-		pruneAfter = defaultPruneAfter
-	}
-	cutoff := clk.Now().UTC().Add(-pruneAfter)
+	now := clk.Now().UTC()
+	deliveryCutoff := now.Add(-olderThan)
 
-	deliveriesDeleted, err := store.PruneDeliveries(ctx, cutoff, defaultPruneLimit)
-	if err != nil {
-		return err
-	}
-	inboundDeleted, err := store.PruneInbound(ctx, cutoff, defaultPruneLimit)
-	if err != nil {
-		return err
+	var totalDeliveries, totalInbound int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		deleted, err := store.PruneDeliveries(ctx, deliveryCutoff, limit)
+		if err != nil {
+			return err
+		}
+		totalDeliveries += deleted
+		if deleted < int64(limit) {
+			break
+		}
 	}
 
-	c.Successf("Pruned deliveries=%d inbound=%d", deliveriesDeleted, inboundDeleted)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		deleted, err := store.PruneInbound(ctx, now, limit)
+		if err != nil {
+			return err
+		}
+		totalInbound += deleted
+		if deleted < int64(limit) {
+			break
+		}
+	}
+
+	c.Successf("Pruned deliveries=%d inbound=%d", totalDeliveries, totalInbound)
 	return nil
 }

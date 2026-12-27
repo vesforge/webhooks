@@ -141,8 +141,14 @@ func TestNewValidationTableNamesAndTxExtractor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	if got := store.tableName("webhook_deliveries"); got != "billing.wh_webhook_deliveries" {
+	if got := store.tableName("webhook_deliveries"); got != `"billing"."wh_webhook_deliveries"` {
 		t.Fatalf("unexpected tableName: %s", got)
+	}
+	if _, err := New(db, WithSchema(strings.Repeat("a", core.MaxSchemaLength+1))); !errors.Is(err, core.ErrInvalidIdentifier) {
+		t.Fatalf("expected ErrInvalidIdentifier for oversized schema, got %v", err)
+	}
+	if _, err := New(db, WithTablePrefix(strings.Repeat("p", core.MaxTablePrefixLength+1))); !errors.Is(err, core.ErrInvalidIdentifier) {
+		t.Fatalf("expected ErrInvalidIdentifier for oversized prefix, got %v", err)
 	}
 	if store.Endpoints() == nil || store.Deliveries() == nil || store.Attempts() == nil || store.Inbound() == nil {
 		t.Fatal("expected non-nil sub-store accessors")
@@ -185,29 +191,53 @@ func TestMigrateRewritesSchemaAndPrefix(t *testing.T) {
 	if len(state.queries) < 2 {
 		t.Fatalf("expected schema + migration queries, got %d", len(state.queries))
 	}
-	if !strings.Contains(state.queries[0].query, "CREATE SCHEMA IF NOT EXISTS billing") {
+	if !strings.Contains(state.queries[0].query, `CREATE SCHEMA IF NOT EXISTS "billing"`) {
 		t.Fatalf("unexpected schema query: %s", state.queries[0].query)
 	}
-	mig := state.queries[1].query
+	var all strings.Builder
+	for _, q := range state.queries[1:] {
+		all.WriteString(q.query)
+		all.WriteByte('\n')
+	}
+	mig := all.String()
 	for _, want := range []string{
-		"billing.wh_webhook_endpoints",
-		"billing.wh_webhook_deliveries",
-		"billing.wh_webhook_delivery_attempts",
-		"billing.wh_webhook_inbound_events",
-		"wh_idx_webhook_endpoints_status",
-		"wh_idx_webhook_deliveries_pending",
-		"wh_idx_webhook_deliveries_processing",
-		"wh_idx_webhook_deliveries_delivered",
-		"wh_idx_webhook_deliveries_endpoint",
-		"wh_idx_webhook_delivery_attempts_delivery",
-		"wh_idx_webhook_inbound_events_expires",
+		`"billing"."wh_webhook_endpoints"`,
+		`"billing"."wh_webhook_deliveries"`,
+		`"billing"."wh_webhook_delivery_attempts"`,
+		`"billing"."wh_webhook_inbound_events"`,
+		`"wh_idx_webhook_endpoints_status"`,
+		`"wh_idx_webhook_deliveries_pending"`,
+		`"wh_idx_webhook_deliveries_processing"`,
+		`"wh_idx_webhook_deliveries_delivered"`,
+		`"wh_idx_webhook_deliveries_endpoint"`,
+		`"wh_idx_webhook_deliveries_status_created"`,
+		`"wh_idx_webhook_delivery_attempts_delivery"`,
+		`"wh_idx_webhook_inbound_events_expires"`,
 	} {
 		if !strings.Contains(mig, want) {
 			t.Fatalf("expected rewritten migration to contain %q, got:\n%s", want, mig)
 		}
 	}
-	if strings.Contains(mig, "billing.wh_idx_") {
+	if strings.Contains(mig, `"billing"."wh_idx_`) {
 		t.Fatalf("index name must not include schema prefix in postgres:\n%s", mig)
+	}
+}
+
+func TestSplitStatementsHandlesCommentsStringsAndDollarQuotes(t *testing.T) {
+	input := `
+	-- comment with; semicolon
+	CREATE TABLE "t" (x TEXT DEFAULT 'a;b''c');
+	/* block comment;
+	   still comment */
+	CREATE FUNCTION f() RETURNS void AS $body$
+	BEGIN
+		PERFORM 'x;y';
+	END;
+	$body$ LANGUAGE plpgsql;
+	`
+	stmts := splitStatements(input)
+	if len(stmts) != 2 {
+		t.Fatalf("expected 2 statements, got %d: %#v", len(stmts), stmts)
 	}
 }
 
@@ -346,7 +376,12 @@ func TestEndpointStoreCRUDCircuitBreakerAndProbes(t *testing.T) {
 		db := newMockSQLDB(t, state)
 		store, _ := New(db)
 
-		updated, err := store.RecordEndpointFailure(context.Background(), "ep-1", 3, time.Minute, 5, "too many failures", now)
+		updated, err := store.RecordEndpointFailure(context.Background(), "ep-1", core.FailurePolicy{
+			FailureThreshold:     3,
+			Cooldown:             time.Minute,
+			AutoDisableThreshold: 5,
+			DisableReason:        "too many failures",
+		}, now)
 		if err != nil {
 			t.Fatalf("RecordEndpointFailure: %v", err)
 		}
@@ -381,6 +416,9 @@ func TestDeliveryStoreLifecycleAndPrune(t *testing.T) {
 	state := &mockDBState{
 		queryFn: func(query string, _ []driver.NamedValue, _ bool) (driver.Rows, error) {
 			if strings.Contains(query, "FOR UPDATE SKIP LOCKED") {
+				if strings.Contains(query, "WHERE status = 'processing'") {
+					return &mockRows{cols: deliveryCols()}, nil
+				}
 				return &mockRows{
 					cols: deliveryCols(),
 					data: [][]driver.Value{
@@ -495,7 +533,7 @@ func TestDeliveryStoreLifecycleAndPrune(t *testing.T) {
 		if strings.Contains(q.query, "GREATEST(attempts - 1, 0)") {
 			sawDeferred = true
 		}
-		if strings.Contains(q.query, "deleted_attempts AS") && strings.Contains(q.query, "DELETE FROM webhook_delivery_attempts") && strings.Contains(q.query, "DELETE FROM webhook_deliveries") {
+		if strings.Contains(q.query, "deleted_attempts AS") && strings.Contains(q.query, `DELETE FROM "webhook_delivery_attempts"`) && strings.Contains(q.query, `DELETE FROM "webhook_deliveries"`) {
 			sawPruneCTE = true
 		}
 	}
@@ -504,6 +542,49 @@ func TestDeliveryStoreLifecycleAndPrune(t *testing.T) {
 	}
 	if !sawPruneCTE {
 		t.Fatal("expected PruneDeliveries to execute atomic CTE deleting attempts then deliveries")
+	}
+}
+
+func TestClaimBatchSortsByAvailableAtAndID(t *testing.T) {
+	t0 := time.Date(2026, 12, 27, 6, 0, 0, 0, time.UTC)
+	t1 := t0.Add(time.Millisecond)
+	t2 := t0.Add(2 * time.Millisecond)
+	leaseEnd := t0.Add(30 * time.Second)
+
+	state := &mockDBState{
+		queryFn: func(query string, _ []driver.NamedValue, _ bool) (driver.Rows, error) {
+			if strings.Contains(query, "WHERE status = 'processing'") {
+				return &mockRows{cols: deliveryCols()}, nil
+			}
+			// Intentionally return rows out of order from UPDATE ... RETURNING.
+			return &mockRows{
+				cols: deliveryCols(),
+				data: [][]driver.Value{
+					{"del-c", "ep-1", "e", []byte(`{}`), []byte(`{}`), "processing", int64(1), int64(5), t2, leaseEnd, "w-1", "", t0, nil},
+					{"del-b", "ep-1", "e", []byte(`{}`), []byte(`{}`), "processing", int64(1), int64(5), t1, leaseEnd, "w-1", "", t0, nil},
+					{"del-a", "ep-1", "e", []byte(`{}`), []byte(`{}`), "processing", int64(1), int64(5), t1, leaseEnd, "w-1", "", t0, nil},
+				},
+			}, nil
+		},
+	}
+
+	db := newMockSQLDB(t, state)
+	store, err := New(db)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	claimed, err := store.ClaimBatch(context.Background(), "w-1", 10, 30*time.Second, t2)
+	if err != nil {
+		t.Fatalf("ClaimBatch: %v", err)
+	}
+	want := []string{"del-a", "del-b", "del-c"}
+	if len(claimed) != len(want) {
+		t.Fatalf("len(claimed) = %d, want %d", len(claimed), len(want))
+	}
+	for i, id := range want {
+		if claimed[i].ID != id {
+			t.Fatalf("claimed[%d].ID = %q, want %q", i, claimed[i].ID, id)
+		}
 	}
 }
 

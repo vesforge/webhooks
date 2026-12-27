@@ -16,8 +16,6 @@ import (
 	"github.com/vesforge/webhooks/core"
 	"github.com/vesforge/webhooks/inbound"
 	"github.com/vesforge/webhooks/outbound"
-	"github.com/vesforge/webhooks/store/mysql"
-	"github.com/vesforge/webhooks/store/postgres"
 )
 
 type manualClock struct {
@@ -47,24 +45,6 @@ func (c *manualClock) Advance(d time.Duration) {
 	c.now = c.now.Add(d).UTC().Truncate(time.Microsecond)
 }
 
-type deliveryReader interface {
-	GetDelivery(ctx context.Context, id string) (core.Delivery, error)
-	ListDeliveries(ctx context.Context, filter core.DeliveryFilter) ([]core.Delivery, error)
-}
-
-func getDeliveryReader(t *testing.T, store core.Store) deliveryReader {
-	t.Helper()
-	switch s := store.(type) {
-	case *postgres.Store:
-		return s.Deliveries()
-	case *mysql.Store:
-		return s.Deliveries()
-	default:
-		t.Fatalf("unsupported store type %T", store)
-		return nil
-	}
-}
-
 func testSecret() string {
 	return "whsec_" + base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
 }
@@ -77,16 +57,16 @@ func runWebhooksIntegrationSuite(
 ) {
 	t.Helper()
 	ctx := context.Background()
-	reader := getDeliveryReader(t, store)
+	reader := store
 	secret := testSecret()
 
 	t.Run("TxRollbackAndCommit", func(t *testing.T) {
 		reset(t)
 		clk := newManualClock(time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC))
 
-		verifier, err := inbound.NewStandardVerifier([]string{secret}, inbound.WithClock(clk))
+		verifier, err := inbound.NewStandardWebhooks([]string{secret}, inbound.WithClock(clk))
 		if err != nil {
-			t.Fatalf("NewStandardVerifier: %v", err)
+			t.Fatalf("NewStandardWebhooks: %v", err)
 		}
 
 		type capturedReq struct {
@@ -248,9 +228,9 @@ func runWebhooksIntegrationSuite(
 		reset(t)
 		clk := newManualClock(time.Date(2026, 12, 27, 13, 0, 0, 0, time.UTC))
 
-		verifier, err := inbound.NewStandardVerifier([]string{secret}, inbound.WithClock(clk))
+		verifier, err := inbound.NewStandardWebhooks([]string{secret}, inbound.WithClock(clk))
 		if err != nil {
-			t.Fatalf("NewStandardVerifier: %v", err)
+			t.Fatalf("NewStandardWebhooks: %v", err)
 		}
 
 		var (
@@ -409,6 +389,7 @@ func runWebhooksIntegrationSuite(
 		disp, err := outbound.NewDispatcher(
 			store,
 			outbound.WithWorkerID("worker-cb"),
+			outbound.WithConcurrency(1),
 			outbound.WithClock(clk),
 			outbound.WithDefaultMaxAttempts(5),
 			outbound.WithBackoff(1*time.Second, 10*time.Second),
@@ -659,13 +640,13 @@ func runWebhooksIntegrationSuite(
 
 		// End-to-end Verifier integration with StoreDeduplicator.
 		clk := newManualClock(t0)
-		verifier, err := inbound.NewStandardVerifier(
+		verifier, err := inbound.NewStandardWebhooks(
 			[]string{secret},
 			inbound.WithClock(clk),
 			inbound.WithDeduplicator(dedup, inbound.WithDedupSource("standard"), inbound.WithDedupTTL(time.Minute)),
 		)
 		if err != nil {
-			t.Fatalf("NewStandardVerifier: %v", err)
+			t.Fatalf("NewStandardWebhooks: %v", err)
 		}
 
 		payload := []byte(`{"id":"evt_v1"}`)

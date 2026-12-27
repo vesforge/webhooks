@@ -12,39 +12,74 @@ import (
 	"github.com/vesforge/webhooks/store/postgres"
 )
 
-// ErrUnsupportedDialect is returned when the configured database dialect
-// is not supported by vesforge/webhooks (supported: postgres, mysql, mariadb).
-var ErrUnsupportedDialect = errors.New("webhooks/laravel: unsupported database dialect")
+var (
+	// ErrUnsupportedDialect is returned when the configured database dialect
+	// is not supported by vesforge/webhooks (supported: postgres, mysql, mariadb).
+	ErrUnsupportedDialect = errors.New("webhooks/laravel: unsupported database dialect")
+	// ErrDatabaseUnavailable is returned when no usable database connection is present in ctx.
+	ErrDatabaseUnavailable = errors.New("webhooks/laravel: database connection unavailable")
+)
 
-func resolveDB(ctx context.Context, connection string) *db.DB {
-	if connection != "" {
-		return db.From(db.Connection(ctx, connection))
+func safeResolveDB(ctx context.Context, connection string) (conn *db.DB, err error) {
+	if ctx == nil {
+		return nil, ErrDatabaseUnavailable
 	}
-	return db.From(ctx)
-}
-
-func safeResolveDB(ctx context.Context, connection string) (conn *db.DB) {
 	defer func() {
 		if recover() != nil {
 			conn = nil
+			err = ErrDatabaseUnavailable
 		}
 	}()
-	return resolveDB(ctx, connection)
+	if connection != "" {
+		conn = db.From(db.Connection(ctx, connection))
+	} else {
+		conn = db.From(ctx)
+	}
+	if conn == nil {
+		return nil, ErrDatabaseUnavailable
+	}
+	return conn, nil
+}
+
+func safePoolDB(ctx context.Context, connection string) (conn *db.DB, err error) {
+	if ctx == nil {
+		return nil, ErrDatabaseUnavailable
+	}
+	defer func() {
+		if recover() != nil {
+			conn = nil
+			err = ErrDatabaseUnavailable
+		}
+	}()
+	poolCtx := db.Outside(ctx)
+	if connection != "" {
+		conn = db.From(db.Connection(poolCtx, connection))
+	} else {
+		conn = db.From(poolCtx)
+	}
+	if conn == nil || conn.Pool() == nil {
+		return nil, ErrDatabaseUnavailable
+	}
+	return conn, nil
 }
 
 // TxExtractor returns a core.TxExtractor that reads the active transaction from
 // go.laravel.com/db contexts. When ctx carries no active transaction on the
 // configured connection, it returns nil so the store falls back to its *sql.DB pool.
+//
+// TxExtractor("") binds to whichever active transaction is on ctx. Callers mixing
+// multiple connections should use StoresFromContext, which scopes extraction to
+// the resolved connection pool.
 func TxExtractor(connection string) core.TxExtractor {
 	return func(ctx context.Context) core.DBTX {
+		if ctx == nil {
+			return nil
+		}
 		if tx, ok := core.TxFromContext(ctx); ok {
 			return tx
 		}
-		if !db.InTransaction(ctx) {
-			return nil
-		}
-		conn := safeResolveDB(ctx, connection)
-		if conn == nil || !conn.InTransaction() {
+		conn, err := safeResolveDB(ctx, connection)
+		if err != nil || conn == nil || !conn.InTransaction() {
 			return nil
 		}
 		return conn
@@ -52,12 +87,34 @@ func TxExtractor(connection string) core.TxExtractor {
 }
 
 // StoresFromContext builds a dialect-matched core.Store from the go.laravel.com/db
-// connection in ctx.
+// connection in ctx. Its transaction extractor is scoped to the resolved connection
+// pool to prevent cross-connection transaction leakage.
 func StoresFromContext(ctx context.Context, cfg Config) (core.Store, error) {
-	conn := resolveDB(ctx, cfg.Connection)
-	extractor := TxExtractor(cfg.Connection)
+	baseConn, err := safeResolveDB(ctx, cfg.Connection)
+	if err != nil {
+		return nil, err
+	}
+	if baseConn.Pool() == nil {
+		return nil, ErrDatabaseUnavailable
+	}
+	extractor := func(callCtx context.Context) core.DBTX {
+		if callCtx == nil {
+			return nil
+		}
+		if tx, ok := core.TxFromContext(callCtx); ok {
+			return tx
+		}
+		callConn, err := safeResolveDB(callCtx, cfg.Connection)
+		if err != nil || callConn == nil || !callConn.InTransaction() {
+			return nil
+		}
+		if callConn.Pool() != baseConn.Pool() {
+			return nil
+		}
+		return callConn
+	}
 
-	switch conn.Dialect() {
+	switch baseConn.Dialect() {
 	case db.Postgres:
 		opts := []postgres.Option{
 			postgres.WithTxExtractor(extractor),
@@ -68,7 +125,7 @@ func StoresFromContext(ctx context.Context, cfg Config) (core.Store, error) {
 		if cfg.TablePrefix != "" {
 			opts = append(opts, postgres.WithTablePrefix(cfg.TablePrefix))
 		}
-		st, err := postgres.New(conn.Pool(), opts...)
+		st, err := postgres.New(baseConn.Pool(), opts...)
 		if err != nil {
 			return nil, err
 		}
@@ -81,19 +138,22 @@ func StoresFromContext(ctx context.Context, cfg Config) (core.Store, error) {
 		if cfg.TablePrefix != "" {
 			opts = append(opts, mysql.WithTablePrefix(cfg.TablePrefix))
 		}
-		st, err := mysql.New(conn.Pool(), opts...)
+		st, err := mysql.New(baseConn.Pool(), opts...)
 		if err != nil {
 			return nil, err
 		}
 		return st, nil
 
 	default:
-		return nil, fmt.Errorf("%w: %v", ErrUnsupportedDialect, conn.Dialect())
+		return nil, fmt.Errorf("%w: %v", ErrUnsupportedDialect, baseConn.Dialect())
 	}
 }
 
 func migrateFromContext(ctx context.Context, cfg Config) error {
-	conn := resolveDB(ctx, cfg.Connection)
+	conn, err := safePoolDB(ctx, cfg.Connection)
+	if err != nil {
+		return err
+	}
 	switch conn.Dialect() {
 	case db.Postgres:
 		var opts []postgres.Option

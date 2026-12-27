@@ -14,177 +14,221 @@ import (
 
 var _ core.DeliveryStore = (*DeliveryStore)(nil)
 
-// DeliveryStore implements core.DeliveryStore for MySQL 8+.
+const batchChunkSize = 500
+
+// DeliveryStore implements core.DeliveryStore for MySQL 8+ and MariaDB 10.6+.
 type DeliveryStore struct {
 	store *Store
 }
 
-// Enqueue persists a single delivery using an active transaction from ctx when present.
-func (d *DeliveryStore) Enqueue(ctx context.Context, del core.Delivery) error {
-	return d.InsertDeliveries(ctx, []core.Delivery{del})
-}
-
-// InsertDeliveries persists one or more deliveries using an active transaction from ctx when present.
+// InsertDeliveries persists one or more deliveries using an active transaction from ctx when present,
+// chunking inserts at 500 rows per statement.
 func (d *DeliveryStore) InsertDeliveries(ctx context.Context, deliveries []core.Delivery) error {
 	if len(deliveries) == 0 {
 		return nil
 	}
 
-	placeholders := make([]string, len(deliveries))
-	args := make([]any, 0, len(deliveries)*14)
-	for i, del := range deliveries {
-		id := del.ID
-		if id == "" {
-			id = core.GenerateID(del.CreatedAt)
-		}
-		status := del.Status
-		if status == "" {
-			status = core.DeliveryPending
-		}
-		maxAttempts := del.MaxAttempts
-		if maxAttempts <= 0 {
-			maxAttempts = 5
-		}
-		createdAt := del.CreatedAt
-		if createdAt.IsZero() {
-			createdAt = time.Now().UTC()
-		} else {
-			createdAt = createdAt.UTC()
-		}
-		availableAt := del.AvailableAt
-		if availableAt.IsZero() {
-			availableAt = createdAt
-		} else {
-			availableAt = availableAt.UTC()
-		}
-		headersJSON, err := marshalStringMap(del.Headers)
-		if err != nil {
-			return fmt.Errorf("mysql: marshal delivery headers: %w", err)
+	table := d.store.tableName("webhook_deliveries")
+	exec := d.store.txOrDB(ctx)
+	nowFallback := time.Now().UTC()
+
+	for start := 0; start < len(deliveries); start += batchChunkSize {
+		end := min(start+batchChunkSize, len(deliveries))
+		chunk := deliveries[start:end]
+
+		placeholders := make([]string, len(chunk))
+		args := make([]any, 0, len(chunk)*14)
+		for i, del := range chunk {
+			id := del.ID
+			if id == "" {
+				id = core.GenerateID(del.CreatedAt)
+			}
+			status := del.Status
+			if status == "" {
+				status = core.DeliveryPending
+			}
+			maxAttempts := del.MaxAttempts
+			if maxAttempts <= 0 {
+				maxAttempts = 5
+			}
+			createdAt := del.CreatedAt
+			if createdAt.IsZero() {
+				createdAt = nowFallback
+			} else {
+				createdAt = createdAt.UTC()
+			}
+			availableAt := del.AvailableAt
+			if availableAt.IsZero() {
+				availableAt = createdAt
+			} else {
+				availableAt = availableAt.UTC()
+			}
+			headersJSON, err := marshalStringMap(del.Headers)
+			if err != nil {
+				return fmt.Errorf("mysql: marshal delivery headers: %w", err)
+			}
+
+			placeholders[i] = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+			args = append(args,
+				id,
+				del.EndpointID,
+				del.EventType,
+				del.Payload,
+				headersJSON,
+				string(status),
+				del.Attempts,
+				maxAttempts,
+				availableAt,
+				nullableTime(del.LockedUntil),
+				del.LockedBy,
+				core.SanitizeUTF8(del.LastError, 4096),
+				createdAt,
+				nullableTime(del.DeliveredAt),
+			)
 		}
 
-		placeholders[i] = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-		args = append(args,
-			id,
-			del.EndpointID,
-			del.EventType,
-			del.Payload,
-			headersJSON,
-			string(status),
-			del.Attempts,
-			maxAttempts,
-			availableAt,
-			nullableTime(del.LockedUntil),
-			del.LockedBy,
-			core.SanitizeUTF8(del.LastError, 4096),
-			createdAt,
-			nullableTime(del.DeliveredAt),
-		)
-	}
+		query := fmt.Sprintf(`
+			INSERT INTO %s (
+				id, endpoint_id, event_type, payload, headers,
+				status, attempts, max_attempts, available_at,
+				locked_until, locked_by, last_error, created_at, delivered_at
+			) VALUES %s
+		`, table, strings.Join(placeholders, ", "))
 
-	query := fmt.Sprintf(`
-		INSERT INTO %s (
-			id, endpoint_id, event_type, payload, headers,
-			status, attempts, max_attempts, available_at,
-			locked_until, locked_by, last_error, created_at, delivered_at
-		) VALUES %s
-	`, d.store.tableName("webhook_deliveries"), strings.Join(placeholders, ", "))
-
-	if _, err := d.store.txOrDB(ctx).ExecContext(ctx, query, args...); err != nil {
-		return fmt.Errorf("mysql: insert deliveries: %w", err)
+		if _, err := exec.ExecContext(ctx, query, args...); err != nil {
+			return fmt.Errorf("mysql: insert deliveries: %w", err)
+		}
 	}
 	return nil
 }
 
-// ClaimBatch atomically claims up to limit ready deliveries inside a transaction using FOR UPDATE SKIP LOCKED.
+// ClaimBatch atomically claims up to limit ready deliveries inside a transaction using FOR UPDATE SKIP LOCKED
+// with bounded deadlock retries. Ready pending deliveries are claimed first, then expired processing leases.
 func (d *DeliveryStore) ClaimBatch(ctx context.Context, workerID string, limit int, leaseDuration time.Duration, now time.Time) ([]core.Delivery, error) {
+	if workerID == "" {
+		return nil, core.ErrEmptyWorkerID
+	}
 	if limit <= 0 {
 		return nil, nil
 	}
-
-	tx, err := d.store.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, fmt.Errorf("mysql: begin claim tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
 
 	nowUTC := now.UTC()
 	leaseEnd := nowUTC.Add(leaseDuration)
 	table := d.store.tableName("webhook_deliveries")
 
-	selectQuery := fmt.Sprintf(`
+	pendingQuery := fmt.Sprintf(`
 		SELECT id, endpoint_id, event_type, payload, headers,
 		       status, attempts, max_attempts, available_at,
 		       locked_until, locked_by, last_error, created_at, delivered_at
 		FROM %s
-		WHERE (status = 'pending' AND available_at <= ?)
-		   OR (status = 'processing' AND locked_until <= ?)
+		WHERE status = 'pending' AND available_at <= ?
 		ORDER BY available_at ASC, id ASC
 		LIMIT ?
 		FOR UPDATE SKIP LOCKED
 	`, table)
 
-	rows, err := tx.QueryContext(ctx, selectQuery, nowUTC, nowUTC, limit)
+	expiredQuery := fmt.Sprintf(`
+		SELECT id, endpoint_id, event_type, payload, headers,
+		       status, attempts, max_attempts, available_at,
+		       locked_until, locked_by, last_error, created_at, delivered_at
+		FROM %s
+		WHERE status = 'processing' AND locked_until <= ?
+		ORDER BY locked_until ASC, id ASC
+		LIMIT ?
+		FOR UPDATE SKIP LOCKED
+	`, table)
+
+	var claimed []core.Delivery
+	err := d.store.retryDeadlock(ctx, func() error {
+		tx, err := d.store.db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("mysql: begin claim tx: %w", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		deliveries, err := queryDeliveries(ctx, tx, pendingQuery, nowUTC, limit)
+		if err != nil {
+			return fmt.Errorf("mysql: select pending claim batch: %w", err)
+		}
+		if len(deliveries) < limit {
+			expired, err := queryDeliveries(ctx, tx, expiredQuery, nowUTC, limit-len(deliveries))
+			if err != nil {
+				return fmt.Errorf("mysql: select expired claim batch: %w", err)
+			}
+			deliveries = append(deliveries, expired...)
+		}
+
+		if len(deliveries) == 0 {
+			if err := tx.Commit(); err != nil {
+				return fmt.Errorf("mysql: commit empty claim tx: %w", err)
+			}
+			claimed = nil
+			return nil
+		}
+
+		placeholders := make([]string, len(deliveries))
+		args := make([]any, 0, len(deliveries)+2)
+		args = append(args, workerID, leaseEnd)
+		for i := range deliveries {
+			placeholders[i] = "?"
+			args = append(args, deliveries[i].ID)
+			deliveries[i].Status = core.DeliveryProcessing
+			deliveries[i].Attempts++
+			deliveries[i].LockedBy = workerID
+			until := leaseEnd
+			deliveries[i].LockedUntil = &until
+		}
+
+		updateQuery := fmt.Sprintf(`
+			UPDATE %s
+			SET status = 'processing',
+			    attempts = attempts + 1,
+			    locked_by = ?,
+			    locked_until = ?
+			WHERE id IN (%s)
+		`, table, strings.Join(placeholders, ", "))
+
+		if _, err := tx.ExecContext(ctx, updateQuery, args...); err != nil {
+			return fmt.Errorf("mysql: mark batch processing: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("mysql: commit claim tx: %w", err)
+		}
+		claimed = deliveries
+		return nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("mysql: select claim batch: %w", err)
+		return nil, err
 	}
+	return claimed, nil
+}
+
+func queryDeliveries(ctx context.Context, tx *sql.Tx, query string, args ...any) ([]core.Delivery, error) {
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
 
 	var deliveries []core.Delivery
 	for rows.Next() {
 		del, err := scanDelivery(rows)
 		if err != nil {
-			_ = rows.Close()
 			return nil, fmt.Errorf("mysql: scan delivery: %w", err)
 		}
 		deliveries = append(deliveries, del)
 	}
 	if err := rows.Err(); err != nil {
-		_ = rows.Close()
 		return nil, fmt.Errorf("mysql: iterate claimed deliveries: %w", err)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, fmt.Errorf("mysql: close claim rows: %w", err)
-	}
-
-	if len(deliveries) == 0 {
-		if err := tx.Commit(); err != nil {
-			return nil, fmt.Errorf("mysql: commit empty claim tx: %w", err)
-		}
-		return nil, nil
-	}
-
-	placeholders := make([]string, len(deliveries))
-	args := make([]any, 0, len(deliveries)+2)
-	args = append(args, workerID, leaseEnd)
-	for i := range deliveries {
-		placeholders[i] = "?"
-		args = append(args, deliveries[i].ID)
-		deliveries[i].Status = core.DeliveryProcessing
-		deliveries[i].Attempts++
-		deliveries[i].LockedBy = workerID
-		until := leaseEnd
-		deliveries[i].LockedUntil = &until
-	}
-
-	updateQuery := fmt.Sprintf(`
-		UPDATE %s
-		SET status = 'processing',
-		    attempts = attempts + 1,
-		    locked_by = ?,
-		    locked_until = ?
-		WHERE id IN (%s)
-	`, table, strings.Join(placeholders, ", "))
-
-	if _, err := tx.ExecContext(ctx, updateQuery, args...); err != nil {
-		return nil, fmt.Errorf("mysql: mark batch processing: %w", err)
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("mysql: commit claim tx: %w", err)
 	}
 	return deliveries, nil
 }
 
 // MarkDelivered transitions a leased delivery to core.DeliveryDelivered.
 func (d *DeliveryStore) MarkDelivered(ctx context.Context, id, workerID string, deliveredAt time.Time) error {
+	if workerID == "" {
+		return core.ErrEmptyWorkerID
+	}
 	query := fmt.Sprintf(`
 		UPDATE %s
 		SET status = 'delivered',
@@ -192,7 +236,7 @@ func (d *DeliveryStore) MarkDelivered(ctx context.Context, id, workerID string, 
 		    locked_until = NULL,
 		    last_error = '',
 		    delivered_at = ?
-		WHERE id = ? AND locked_by = ?
+		WHERE id = ? AND status = 'processing' AND locked_by = ?
 	`, d.store.tableName("webhook_deliveries"))
 
 	if _, err := d.store.db.ExecContext(ctx, query, deliveredAt.UTC(), id, workerID); err != nil {
@@ -203,6 +247,9 @@ func (d *DeliveryStore) MarkDelivered(ctx context.Context, id, workerID string, 
 
 // MarkRetry releases a leased delivery back to pending with a future AvailableAt.
 func (d *DeliveryStore) MarkRetry(ctx context.Context, id, workerID, errMsg string, nextAvailableAt time.Time) error {
+	if workerID == "" {
+		return core.ErrEmptyWorkerID
+	}
 	query := fmt.Sprintf(`
 		UPDATE %s
 		SET status = 'pending',
@@ -210,7 +257,7 @@ func (d *DeliveryStore) MarkRetry(ctx context.Context, id, workerID, errMsg stri
 		    locked_until = NULL,
 		    last_error = ?,
 		    available_at = ?
-		WHERE id = ? AND locked_by = ?
+		WHERE id = ? AND status = 'processing' AND locked_by = ?
 	`, d.store.tableName("webhook_deliveries"))
 
 	if _, err := d.store.db.ExecContext(ctx, query, core.SanitizeUTF8(errMsg, 4096), nextAvailableAt.UTC(), id, workerID); err != nil {
@@ -221,6 +268,9 @@ func (d *DeliveryStore) MarkRetry(ctx context.Context, id, workerID, errMsg stri
 
 // RescheduleDeferred returns a leased delivery to pending without consuming an attempt.
 func (d *DeliveryStore) RescheduleDeferred(ctx context.Context, id, workerID, reason string, nextAvailableAt time.Time) error {
+	if workerID == "" {
+		return core.ErrEmptyWorkerID
+	}
 	query := fmt.Sprintf(`
 		UPDATE %s
 		SET status = 'pending',
@@ -229,7 +279,7 @@ func (d *DeliveryStore) RescheduleDeferred(ctx context.Context, id, workerID, re
 		    last_error = ?,
 		    available_at = ?,
 		    attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END
-		WHERE id = ? AND locked_by = ?
+		WHERE id = ? AND status = 'processing' AND locked_by = ?
 	`, d.store.tableName("webhook_deliveries"))
 
 	if _, err := d.store.db.ExecContext(ctx, query, core.SanitizeUTF8(reason, 4096), nextAvailableAt.UTC(), id, workerID); err != nil {
@@ -240,13 +290,16 @@ func (d *DeliveryStore) RescheduleDeferred(ctx context.Context, id, workerID, re
 
 // MarkDead transitions a leased delivery to core.DeliveryDead.
 func (d *DeliveryStore) MarkDead(ctx context.Context, id, workerID, errMsg string) error {
+	if workerID == "" {
+		return core.ErrEmptyWorkerID
+	}
 	query := fmt.Sprintf(`
 		UPDATE %s
 		SET status = 'dead',
 		    locked_by = '',
 		    locked_until = NULL,
 		    last_error = ?
-		WHERE id = ? AND locked_by = ?
+		WHERE id = ? AND status = 'processing' AND locked_by = ?
 	`, d.store.tableName("webhook_deliveries"))
 
 	if _, err := d.store.db.ExecContext(ctx, query, core.SanitizeUTF8(errMsg, 4096), id, workerID); err != nil {
@@ -313,6 +366,9 @@ func (d *DeliveryStore) ListDeliveries(ctx context.Context, filter core.Delivery
 			b.WriteString(" OFFSET ?")
 			args = append(args, filter.Offset)
 		}
+	} else if filter.Offset > 0 {
+		b.WriteString(" LIMIT 18446744073709551615 OFFSET ?")
+		args = append(args, filter.Offset)
 	}
 
 	rows, err := d.store.txOrDB(ctx).QueryContext(ctx, b.String(), args...)
@@ -331,13 +387,6 @@ func (d *DeliveryStore) ListDeliveries(ctx context.Context, filter core.Delivery
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("mysql: iterate deliveries: %w", err)
-	}
-
-	if filter.Limit <= 0 && filter.Offset > 0 {
-		if filter.Offset >= len(matched) {
-			return nil, nil
-		}
-		matched = matched[filter.Offset:]
 	}
 	return matched, nil
 }
@@ -371,55 +420,42 @@ func (d *DeliveryStore) Replay(ctx context.Context, deliveryID string, now time.
 }
 
 // ReplayDeadByEndpoint resets up to limit dead deliveries (for endpointID, or all endpoints when empty) to pending.
+// When limit <= 0, all matching dead deliveries are replayed.
 func (d *DeliveryStore) ReplayDeadByEndpoint(ctx context.Context, endpointID string, limit int, now time.Time) (int64, error) {
-	if limit <= 0 {
-		limit = 100
-	}
-	table := d.store.tableName("webhook_deliveries")
-	nowUTC := now.UTC()
-
-	var (
-		res sql.Result
-		err error
-	)
+	clauses := []string{"status = 'dead'"}
+	args := []any{now.UTC()}
 	if endpointID != "" {
-		query := fmt.Sprintf(`
-			UPDATE %s
-			SET status = 'pending',
-			    attempts = 0,
-			    available_at = ?,
-			    locked_by = '',
-			    locked_until = NULL,
-			    last_error = '',
-			    delivered_at = NULL
-			WHERE endpoint_id = ? AND status = 'dead'
-			ORDER BY created_at ASC, id ASC
-			LIMIT ?
-		`, table)
-		res, err = d.store.db.ExecContext(ctx, query, nowUTC, endpointID, limit)
-	} else {
-		query := fmt.Sprintf(`
-			UPDATE %s
-			SET status = 'pending',
-			    attempts = 0,
-			    available_at = ?,
-			    locked_by = '',
-			    locked_until = NULL,
-			    last_error = '',
-			    delivered_at = NULL
-			WHERE status = 'dead'
-			ORDER BY created_at ASC, id ASC
-			LIMIT ?
-		`, table)
-		res, err = d.store.db.ExecContext(ctx, query, nowUTC, limit)
+		clauses = append(clauses, "endpoint_id = ?")
+		args = append(args, endpointID)
 	}
+	limitClause := ""
+	if limit > 0 {
+		limitClause = "LIMIT ?"
+		args = append(args, limit)
+	}
+	query := fmt.Sprintf(`
+		UPDATE %s
+		SET status = 'pending',
+		    attempts = 0,
+		    available_at = ?,
+		    locked_by = '',
+		    locked_until = NULL,
+		    last_error = '',
+		    delivered_at = NULL
+		WHERE %s
+		ORDER BY created_at ASC, id ASC
+		%s
+	`, d.store.tableName("webhook_deliveries"), strings.Join(clauses, " AND "), limitClause)
+
+	res, err := d.store.db.ExecContext(ctx, query, args...)
 	if err != nil {
 		return 0, fmt.Errorf("mysql: replay dead deliveries: %w", err)
 	}
 	return res.RowsAffected()
 }
 
-// PruneDeliveries deletes up to limit delivered deliveries older than deliveredBefore and their attempts.
+// PruneDeliveries deletes up to limit delivered deliveries older than deliveredBefore and their attempts
+// inside a single transaction, chunking deletes at 500 rows per statement.
 func (d *DeliveryStore) PruneDeliveries(ctx context.Context, deliveredBefore time.Time, limit int) (int64, error) {
 	if limit <= 0 {
 		limit = 1000
@@ -427,6 +463,12 @@ func (d *DeliveryStore) PruneDeliveries(ctx context.Context, deliveredBefore tim
 
 	deliveriesTable := d.store.tableName("webhook_deliveries")
 	attemptsTable := d.store.tableName("webhook_delivery_attempts")
+
+	tx, err := d.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("mysql: begin prune deliveries tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
 
 	selectQuery := fmt.Sprintf(`
 		SELECT id
@@ -436,7 +478,7 @@ func (d *DeliveryStore) PruneDeliveries(ctx context.Context, deliveredBefore tim
 		LIMIT ?
 	`, deliveriesTable)
 
-	rows, err := d.store.db.QueryContext(ctx, selectQuery, deliveredBefore.UTC(), limit)
+	rows, err := tx.QueryContext(ctx, selectQuery, deliveredBefore.UTC(), limit)
 	if err != nil {
 		return 0, fmt.Errorf("mysql: select deliveries to prune: %w", err)
 	}
@@ -459,28 +501,46 @@ func (d *DeliveryStore) PruneDeliveries(ctx context.Context, deliveredBefore tim
 	}
 
 	if len(ids) == 0 {
+		if err := tx.Commit(); err != nil {
+			return 0, fmt.Errorf("mysql: commit empty prune tx: %w", err)
+		}
 		return 0, nil
 	}
 
-	placeholders := make([]string, len(ids))
-	args := make([]any, len(ids))
-	for i, id := range ids {
-		placeholders[i] = "?"
-		args[i] = id
-	}
-	inClause := strings.Join(placeholders, ", ")
+	var totalDeleted int64
+	for start := 0; start < len(ids); start += batchChunkSize {
+		end := min(start+batchChunkSize, len(ids))
+		chunk := ids[start:end]
 
-	deleteAttemptsQuery := fmt.Sprintf(`DELETE FROM %s WHERE delivery_id IN (%s)`, attemptsTable, inClause)
-	if _, err := d.store.db.ExecContext(ctx, deleteAttemptsQuery, args...); err != nil {
-		return 0, fmt.Errorf("mysql: prune delivery attempts: %w", err)
+		placeholders := make([]string, len(chunk))
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			placeholders[i] = "?"
+			args[i] = id
+		}
+		inClause := strings.Join(placeholders, ", ")
+
+		deleteAttemptsQuery := fmt.Sprintf(`DELETE FROM %s WHERE delivery_id IN (%s)`, attemptsTable, inClause)
+		if _, err := tx.ExecContext(ctx, deleteAttemptsQuery, args...); err != nil {
+			return 0, fmt.Errorf("mysql: prune delivery attempts: %w", err)
+		}
+
+		deleteDeliveriesQuery := fmt.Sprintf(`DELETE FROM %s WHERE id IN (%s)`, deliveriesTable, inClause)
+		res, err := tx.ExecContext(ctx, deleteDeliveriesQuery, args...)
+		if err != nil {
+			return 0, fmt.Errorf("mysql: prune deliveries: %w", err)
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return 0, fmt.Errorf("mysql: prune deliveries rows affected: %w", err)
+		}
+		totalDeleted += affected
 	}
 
-	deleteDeliveriesQuery := fmt.Sprintf(`DELETE FROM %s WHERE id IN (%s)`, deliveriesTable, inClause)
-	res, err := d.store.db.ExecContext(ctx, deleteDeliveriesQuery, args...)
-	if err != nil {
-		return 0, fmt.Errorf("mysql: prune deliveries: %w", err)
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("mysql: commit prune deliveries tx: %w", err)
 	}
-	return res.RowsAffected()
+	return totalDeleted, nil
 }
 
 func scanDelivery(s rowScanner) (core.Delivery, error) {

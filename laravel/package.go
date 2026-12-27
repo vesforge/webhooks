@@ -84,6 +84,12 @@ func New(cfg Config) *Package {
 // Register wires embedded schema migrations and webhooks CLI commands into app.
 func (p *Package) Register(app *laravel.Registrar) error {
 	cfg := p.cfg
+	if err := core.ValidateSQLIdentifier(cfg.Schema); err != nil {
+		return err
+	}
+	if err := core.ValidateTablePrefix(cfg.TablePrefix); err != nil {
+		return err
+	}
 	app.Migrations(db.Migration{
 		Name:          migrationName,
 		NoTransaction: true,

@@ -268,22 +268,131 @@ func (e *EndpointStore) RecordEndpointSuccess(ctx context.Context, id string, no
 	return nil
 }
 
-// RecordEndpointFailure atomically increments consecutive failures and applies circuit-open
-// and auto-disable thresholds in a single UPDATE ... RETURNING statement.
-func (e *EndpointStore) RecordEndpointFailure(ctx context.Context, id string, failureThreshold int, cooldown time.Duration, autoDisableThreshold int, reason string, now time.Time) (core.Endpoint, error) {
+// UpdateEndpoint updates mutable configuration fields (URL, EventTypes, Metadata, UpdatedAt) of an existing endpoint.
+func (e *EndpointStore) UpdateEndpoint(ctx context.Context, ep core.Endpoint) error {
+	if ep.ID == "" {
+		return core.ErrEmptyEndpointID
+	}
+	if ep.URL == "" {
+		return core.ErrEmptyURL
+	}
+	updatedAt := ep.UpdatedAt.UTC()
+	if ep.UpdatedAt.IsZero() {
+		updatedAt = time.Now().UTC()
+	}
+
+	eventTypesJSON, err := marshalStringSlice(ep.EventTypes)
+	if err != nil {
+		return fmt.Errorf("postgres: marshal event types: %w", err)
+	}
+	metadataJSON, err := marshalStringMap(ep.Metadata)
+	if err != nil {
+		return fmt.Errorf("postgres: marshal metadata: %w", err)
+	}
+
+	query := fmt.Sprintf(`
+		UPDATE %s
+		SET url = $2,
+		    event_types = $3::jsonb,
+		    metadata = $4::jsonb,
+		    updated_at = $5
+		WHERE id = $1
+	`, e.store.tableName("webhook_endpoints"))
+
+	res, err := e.store.txOrDB(ctx).ExecContext(ctx, query, ep.ID, ep.URL, eventTypesJSON, metadataJSON, updatedAt)
+	if err != nil {
+		return fmt.Errorf("postgres: update endpoint: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("postgres: update endpoint rows affected: %w", err)
+	}
+	if affected == 0 {
+		return core.ErrEndpointNotFound
+	}
+	return nil
+}
+
+// RotateEndpointSecret promotes the current secret to previous_secret with previousExpiresAt
+// and installs newSecret as the active secret atomically.
+func (e *EndpointStore) RotateEndpointSecret(ctx context.Context, id, newSecret string, previousExpiresAt, now time.Time) (core.Endpoint, error) {
+	if id == "" {
+		return core.Endpoint{}, core.ErrEmptyEndpointID
+	}
+	if newSecret == "" {
+		return core.Endpoint{}, core.ErrEmptySecret
+	}
+	updatedAt := now.UTC()
+	if now.IsZero() {
+		updatedAt = time.Now().UTC()
+	}
+	var prevExpiresAt any
+	if !previousExpiresAt.IsZero() {
+		prevExpiresAt = previousExpiresAt.UTC()
+	}
+
+	query := fmt.Sprintf(`
+		UPDATE %s
+		SET previous_secret = secret,
+		    previous_secret_expires_at = $3,
+		    secret = $2,
+		    updated_at = $4
+		WHERE id = $1
+		RETURNING id, url, secret, previous_secret, previous_secret_expires_at,
+		          event_types, status, consecutive_failures, circuit_state,
+		          circuit_open_until, disabled_at, disabled_reason, metadata,
+		          created_at, updated_at
+	`, e.store.tableName("webhook_endpoints"))
+
+	row := e.store.txOrDB(ctx).QueryRowContext(ctx, query, id, newSecret, prevExpiresAt, updatedAt)
+	ep, err := scanEndpointRow(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return core.Endpoint{}, core.ErrEndpointNotFound
+		}
+		return core.Endpoint{}, fmt.Errorf("postgres: rotate endpoint secret: %w", err)
+	}
+	return ep, nil
+}
+
+// DeleteEndpoint deletes an endpoint by ID, returning core.ErrEndpointNotFound if missing.
+func (e *EndpointStore) DeleteEndpoint(ctx context.Context, id string) error {
+	if id == "" {
+		return core.ErrEmptyEndpointID
+	}
+
+	query := fmt.Sprintf(`DELETE FROM %s WHERE id = $1`, e.store.tableName("webhook_endpoints"))
+	res, err := e.store.txOrDB(ctx).ExecContext(ctx, query, id)
+	if err != nil {
+		return fmt.Errorf("postgres: delete endpoint: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("postgres: delete endpoint rows affected: %w", err)
+	}
+	if affected == 0 {
+		return core.ErrEndpointNotFound
+	}
+	return nil
+}
+
+// RecordEndpointFailure atomically increments consecutive failures and applies policy
+// in a single UPDATE ... RETURNING statement. A failure in half_open state always
+// re-opens the circuit when policy.FailureThreshold > 0.
+func (e *EndpointStore) RecordEndpointFailure(ctx context.Context, id string, policy core.FailurePolicy, now time.Time) (core.Endpoint, error) {
 	nowUTC := now.UTC()
-	openUntil := nowUTC.Add(cooldown)
-	safeReason := core.SanitizeUTF8(reason, 4096)
+	openUntil := nowUTC.Add(policy.Cooldown)
+	safeReason := core.SanitizeUTF8(policy.DisableReason, 4096)
 
 	query := fmt.Sprintf(`
 		UPDATE %s
 		SET consecutive_failures = consecutive_failures + 1,
 		    circuit_state = CASE
-		        WHEN $2 > 0 AND consecutive_failures + 1 >= $2 THEN 'open'
+		        WHEN $2 > 0 AND (circuit_state = 'half_open' OR consecutive_failures + 1 >= $2) THEN 'open'
 		        ELSE circuit_state
 		    END,
 		    circuit_open_until = CASE
-		        WHEN $2 > 0 AND consecutive_failures + 1 >= $2 THEN $3
+		        WHEN $2 > 0 AND (circuit_state = 'half_open' OR consecutive_failures + 1 >= $2) THEN $3
 		        ELSE circuit_open_until
 		    END,
 		    status = CASE
@@ -306,7 +415,7 @@ func (e *EndpointStore) RecordEndpointFailure(ctx context.Context, id string, fa
 		          created_at, updated_at
 	`, e.store.tableName("webhook_endpoints"))
 
-	row := e.store.db.QueryRowContext(ctx, query, id, failureThreshold, openUntil, autoDisableThreshold, safeReason, nowUTC)
+	row := e.store.db.QueryRowContext(ctx, query, id, policy.FailureThreshold, openUntil, policy.AutoDisableThreshold, safeReason, nowUTC)
 	ep, err := scanEndpointRow(row)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {

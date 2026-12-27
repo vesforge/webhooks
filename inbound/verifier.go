@@ -9,7 +9,9 @@ import (
 	"crypto/sha512"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"hash"
 	"net/http"
 	"strconv"
@@ -32,8 +34,8 @@ var (
 	ErrInvalidTimestamp  = errors.New("inbound: invalid webhook timestamp")
 	ErrTimestampExpired  = errors.New("inbound: webhook timestamp outside tolerance window")
 	ErrMissingWebhookID  = errors.New("inbound: missing webhook id")
+	ErrInvalidWebhookID  = errors.New("inbound: invalid webhook id")
 	ErrPayloadTooLarge   = errors.New("inbound: request body exceeds maximum size")
-	ErrBodyTooLarge      = ErrPayloadTooLarge
 	ErrDuplicateWebhook  = errors.New("inbound: duplicate webhook delivery")
 	ErrInvalidSecret     = errors.New("inbound: invalid or empty webhook secret")
 	ErrUnsupportedScheme = errors.New("inbound: unsupported verification scheme")
@@ -186,6 +188,17 @@ type Verifier struct {
 	dedupTTL              time.Duration
 }
 
+// StripeJSONIDExtractor extracts the top-level "id" string field from a Stripe webhook JSON body.
+func StripeJSONIDExtractor(_ http.Header, body []byte) string {
+	var envelope struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		return ""
+	}
+	return envelope.ID
+}
+
 // NewVerifier constructs a Verifier for the given scheme and signing secrets.
 func NewVerifier(scheme Scheme, secrets []string, opts ...Option) (*Verifier, error) {
 	switch scheme {
@@ -207,10 +220,6 @@ func NewVerifier(scheme Scheme, secrets []string, opts ...Option) (*Verifier, er
 		}
 	}
 
-	if v.deduplicator != nil && v.dedupSource == "" {
-		v.dedupSource = string(v.scheme)
-	}
-
 	decodedSecrets, err := decodeSecrets(scheme, secrets)
 	if err != nil {
 		return nil, err
@@ -225,6 +234,21 @@ func NewVerifier(scheme Scheme, secrets []string, opts ...Option) (*Verifier, er
 		v.hmacCfg = normalized
 	}
 
+	if v.deduplicator != nil {
+		if v.dedupSource == "" {
+			v.dedupSource = string(v.scheme)
+		}
+		if len(v.dedupSource) > maxDedupSourceLen {
+			return nil, fmt.Errorf("%w: dedup source exceeds %d bytes", ErrInvalidWebhookID, maxDedupSourceLen)
+		}
+		if scheme == SchemeStripe && v.idHeader == "" && v.idExtractor == nil {
+			return nil, fmt.Errorf("%w: deduplication for scheme %q requires WithIDHeader or WithIDExtractor", ErrMissingWebhookID, scheme)
+		}
+		if scheme == SchemeHMAC && v.hmacCfg.IDHeader == "" && v.idHeader == "" && v.idExtractor == nil {
+			return nil, fmt.Errorf("%w: deduplication for scheme %q requires IDHeader or WithIDExtractor", ErrMissingWebhookID, scheme)
+		}
+	}
+
 	return v, nil
 }
 
@@ -233,19 +257,9 @@ func NewStandardWebhooks(secrets []string, opts ...Option) (*Verifier, error) {
 	return NewVerifier(SchemeStandardWebhooks, secrets, opts...)
 }
 
-// NewStandardVerifier constructs a Standard Webhooks v1 verifier.
-func NewStandardVerifier(secrets []string, opts ...Option) (*Verifier, error) {
-	return NewStandardWebhooks(secrets, opts...)
-}
-
 // NewStripe constructs a Stripe webhook verifier.
 func NewStripe(secrets []string, opts ...Option) (*Verifier, error) {
 	return NewVerifier(SchemeStripe, secrets, opts...)
-}
-
-// NewStripeVerifier constructs a Stripe webhook verifier.
-func NewStripeVerifier(secrets []string, opts ...Option) (*Verifier, error) {
-	return NewStripe(secrets, opts...)
 }
 
 // NewGitHub constructs a GitHub webhook verifier.
@@ -253,19 +267,9 @@ func NewGitHub(secrets []string, opts ...Option) (*Verifier, error) {
 	return NewVerifier(SchemeGitHub, secrets, opts...)
 }
 
-// NewGitHubVerifier constructs a GitHub webhook verifier.
-func NewGitHubVerifier(secrets []string, opts ...Option) (*Verifier, error) {
-	return NewGitHub(secrets, opts...)
-}
-
 // NewShopify constructs a Shopify webhook verifier.
 func NewShopify(secrets []string, opts ...Option) (*Verifier, error) {
 	return NewVerifier(SchemeShopify, secrets, opts...)
-}
-
-// NewShopifyVerifier constructs a Shopify webhook verifier.
-func NewShopifyVerifier(secrets []string, opts ...Option) (*Verifier, error) {
-	return NewShopify(secrets, opts...)
 }
 
 // NewHMAC constructs a generic HMAC webhook verifier.
@@ -274,11 +278,6 @@ func NewHMAC(cfg HMACConfig, secrets []string, opts ...Option) (*Verifier, error
 	allOpts = append(allOpts, WithHMACConfig(cfg))
 	allOpts = append(allOpts, opts...)
 	return NewVerifier(SchemeHMAC, secrets, allOpts...)
-}
-
-// NewHMACVerifier constructs a generic HMAC webhook verifier.
-func NewHMACVerifier(cfg HMACConfig, secrets []string, opts ...Option) (*Verifier, error) {
-	return NewHMAC(cfg, secrets, opts...)
 }
 
 // Verify verifies headers and body, enforces replay tolerance, extracts the event ID,
@@ -318,10 +317,19 @@ func (v *Verifier) Verify(ctx context.Context, headers http.Header, body []byte)
 	}
 
 	// Post-auth deduplication: runs strictly after signature and timestamp checks succeed.
-	if v.deduplicator != nil && id != "" {
+	if v.deduplicator != nil {
+		if id == "" {
+			return VerifiedEvent{}, ErrMissingWebhookID
+		}
 		source := v.dedupSource
 		if source == "" {
 			source = string(v.scheme)
+		}
+		if len(source) > maxDedupSourceLen {
+			return VerifiedEvent{}, fmt.Errorf("%w: dedup source exceeds %d bytes", ErrInvalidWebhookID, maxDedupSourceLen)
+		}
+		if len(id) > maxDedupEventIDLen {
+			return VerifiedEvent{}, fmt.Errorf("%w: webhook id exceeds %d bytes", ErrInvalidWebhookID, maxDedupEventIDLen)
 		}
 		ttl := v.dedupTTL
 		if ttl <= 0 {
@@ -341,6 +349,24 @@ func (v *Verifier) Verify(ctx context.Context, headers http.Header, body []byte)
 		Timestamp: ts,
 		Body:      bytes.Clone(body),
 	}, nil
+}
+
+// ReleaseDedup removes the deduplication marker for eventID using a detached timeout context
+// so transient downstream failures (5xx or panic) allow sender retries to be processed.
+func (v *Verifier) ReleaseDedup(ctx context.Context, eventID string) error {
+	if v == nil || v.deduplicator == nil || eventID == "" {
+		return nil
+	}
+	source := v.dedupSource
+	if source == "" {
+		source = string(v.scheme)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dedupReleaseTimeout)
+	defer cancel()
+	return v.deduplicator.Delete(releaseCtx, source, eventID)
 }
 
 func (v *Verifier) verifyStandardWebhooks(headers http.Header, body []byte, now time.Time) (string, time.Time, error) {
@@ -379,14 +405,13 @@ func (v *Verifier) verifyStandardWebhooks(headers http.Header, body []byte, now 
 		return "", time.Time{}, ErrInvalidSignature
 	}
 
-	signedPayload := make([]byte, 0, len(id)+1+len(tsStr)+1+len(body))
-	signedPayload = append(signedPayload, id...)
-	signedPayload = append(signedPayload, '.')
-	signedPayload = append(signedPayload, tsStr...)
-	signedPayload = append(signedPayload, '.')
-	signedPayload = append(signedPayload, body...)
-
-	if !v.matchesAnySecret(sha256.New, signedPayload, sigCandidates) {
+	if !v.matchesAnySecretStream(sha256.New, sigCandidates, func(mac hash.Hash) {
+		_, _ = mac.Write([]byte(id))
+		_, _ = mac.Write([]byte("."))
+		_, _ = mac.Write([]byte(tsStr))
+		_, _ = mac.Write([]byte("."))
+		_, _ = mac.Write(body)
+	}) {
 		return "", time.Time{}, ErrInvalidSignature
 	}
 	return id, tsTime, nil
@@ -450,12 +475,11 @@ func (v *Verifier) verifyStripe(headers http.Header, body []byte, now time.Time)
 		return time.Time{}, ErrInvalidSignature
 	}
 
-	signedPayload := make([]byte, 0, len(tsStr)+1+len(body))
-	signedPayload = append(signedPayload, tsStr...)
-	signedPayload = append(signedPayload, '.')
-	signedPayload = append(signedPayload, body...)
-
-	if !v.matchesAnySecret(sha256.New, signedPayload, sigCandidates) {
+	if !v.matchesAnySecretStream(sha256.New, sigCandidates, func(mac hash.Hash) {
+		_, _ = mac.Write([]byte(tsStr))
+		_, _ = mac.Write([]byte("."))
+		_, _ = mac.Write(body)
+	}) {
 		return time.Time{}, ErrInvalidSignature
 	}
 	return tsTime, nil
@@ -540,20 +564,22 @@ func (v *Verifier) verifyHMAC(headers http.Header, body []byte, now time.Time) (
 		return "", time.Time{}, ErrInvalidSignature
 	}
 
-	signedPayload := body
-	if v.hmacCfg.SignedTemplate == "timestamp.body" {
-		signedPayload = make([]byte, 0, len(tsStr)+1+len(body))
-		signedPayload = append(signedPayload, tsStr...)
-		signedPayload = append(signedPayload, '.')
-		signedPayload = append(signedPayload, body...)
-	}
-
 	newHash := sha256.New
 	if v.hmacCfg.Hash == HashSHA512 {
 		newHash = sha512.New
 	}
 
-	if !v.matchesAnySecret(newHash, signedPayload, [][]byte{sigBytes}) {
+	var matched bool
+	if v.hmacCfg.SignedTemplate == "timestamp.body" {
+		matched = v.matchesAnySecretStream(newHash, [][]byte{sigBytes}, func(mac hash.Hash) {
+			_, _ = mac.Write([]byte(tsStr))
+			_, _ = mac.Write([]byte("."))
+			_, _ = mac.Write(body)
+		})
+	} else {
+		matched = v.matchesAnySecret(newHash, body, [][]byte{sigBytes})
+	}
+	if !matched {
 		return "", time.Time{}, ErrInvalidSignature
 	}
 
@@ -579,9 +605,15 @@ func (v *Verifier) parseAndCheckUnixTimestamp(tsStr string, now time.Time) (time
 }
 
 func (v *Verifier) matchesAnySecret(newHash func() hash.Hash, payload []byte, sigCandidates [][]byte) bool {
+	return v.matchesAnySecretStream(newHash, sigCandidates, func(mac hash.Hash) {
+		_, _ = mac.Write(payload)
+	})
+}
+
+func (v *Verifier) matchesAnySecretStream(newHash func() hash.Hash, sigCandidates [][]byte, writePayload func(hash.Hash)) bool {
 	for _, secret := range v.secrets {
 		mac := hmac.New(newHash, secret)
-		_, _ = mac.Write(payload)
+		writePayload(mac)
 		expected := mac.Sum(nil)
 		for _, candidate := range sigCandidates {
 			if hmac.Equal(expected, candidate) {
@@ -602,17 +634,16 @@ func decodeSecrets(scheme Scheme, secrets []string) ([][]byte, error) {
 			return nil, ErrInvalidSecret
 		}
 		if scheme == SchemeStandardWebhooks {
-			if suffix, ok := strings.CutPrefix(raw, "whsec_"); ok {
-				if suffix == "" {
-					return nil, ErrInvalidSecret
-				}
-				b, err := decodeBase64Flexible(suffix)
-				if err != nil || len(b) == 0 {
-					return nil, ErrInvalidSecret
-				}
-				decoded = append(decoded, b)
-				continue
+			encoded := strings.TrimPrefix(raw, "whsec_")
+			if encoded == "" {
+				return nil, ErrInvalidSecret
 			}
+			b, err := decodeBase64Flexible(encoded)
+			if err != nil || len(b) == 0 {
+				return nil, ErrInvalidSecret
+			}
+			decoded = append(decoded, b)
+			continue
 		}
 		decoded = append(decoded, []byte(raw))
 	}
