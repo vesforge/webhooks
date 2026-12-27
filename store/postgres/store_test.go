@@ -511,8 +511,8 @@ func TestAttemptStoreSanitizesUTF8AndListsOrdered(t *testing.T) {
 	now := time.Date(2026, 12, 27, 6, 0, 0, 0, time.UTC)
 	state := &mockDBState{
 		queryFn: func(query string, _ []driver.NamedValue, _ bool) (driver.Rows, error) {
-			if !strings.Contains(query, "ORDER BY attempt_number ASC, created_at ASC") {
-				t.Fatalf("expected ordered attempt query, got: %s", query)
+			if !strings.Contains(query, "ORDER BY created_at ASC, attempt_number ASC, id ASC") {
+				t.Fatalf("expected chronological ordered attempt query, got: %s", query)
 			}
 			return &mockRows{
 				cols: []string{"id", "delivery_id", "endpoint_id", "attempt_number", "status_code", "response_body", "error_message", "duration_ms", "created_at"},

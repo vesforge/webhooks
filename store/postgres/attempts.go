@@ -51,14 +51,15 @@ func (a *AttemptStore) RecordAttempt(ctx context.Context, attempt core.DeliveryA
 	return nil
 }
 
-// ListAttempts returns delivery attempts for deliveryID ordered by attempt_number ASC, created_at ASC.
+// ListAttempts returns delivery attempts for deliveryID ordered chronologically
+// (created_at ASC, attempt_number ASC, id ASC).
 func (a *AttemptStore) ListAttempts(ctx context.Context, deliveryID string) ([]core.DeliveryAttempt, error) {
 	query := fmt.Sprintf(`
 		SELECT id, delivery_id, endpoint_id, attempt_number,
 		       status_code, response_body, error_message, duration_ms, created_at
 		FROM %s
 		WHERE delivery_id = $1
-		ORDER BY attempt_number ASC, created_at ASC
+		ORDER BY created_at ASC, attempt_number ASC, id ASC
 	`, a.store.tableName("webhook_delivery_attempts"))
 
 	rows, err := a.store.txOrDB(ctx).QueryContext(ctx, query, deliveryID)

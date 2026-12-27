@@ -709,7 +709,7 @@ func TestAttemptStoreSanitizesUTF8AndListsOrdered(t *testing.T) {
 
 	state := &mockDBState{
 		queryFn: func(query string, _ []driver.NamedValue, _ bool) (driver.Rows, error) {
-			if !strings.Contains(query, "ORDER BY attempt_number ASC, created_at ASC") {
+			if !strings.Contains(query, "ORDER BY created_at ASC, attempt_number ASC, id ASC") {
 				t.Fatalf("unexpected attempt ordering query: %s", query)
 			}
 			return &mockRows{
