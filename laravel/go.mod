@@ -5,7 +5,7 @@ go 1.27
 replace github.com/vesforge/webhooks => ../
 
 require (
-	github.com/vesforge/webhooks v0.0.0-00010101000000-000000000000
+	github.com/vesforge/webhooks v0.0.0
 	go.laravel.com v0.7.0
 )
 

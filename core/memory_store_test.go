@@ -59,9 +59,24 @@ func TestValidateSQLIdentifierAndTxContext(t *testing.T) {
 		t.Fatalf("expected empty tx context, got (%v, %v)", got, ok)
 	}
 
+	var nilCtx context.Context
+	if got, ok := core.TxFromContext(nilCtx); ok || got != nil {
+		t.Fatalf("expected nil context to return no tx, got (%v, %v)", got, ok)
+	}
+
 	txCtxNil := core.WithTx(ctx, nil)
 	if got, ok := core.TxFromContext(txCtxNil); ok || got != nil {
 		t.Fatalf("expected nil tx to be ignored, got (%v, %v)", got, ok)
+	}
+
+	var typedNilDB *sql.DB
+	if got, ok := core.TxFromContext(core.WithTx(ctx, typedNilDB)); ok || got != nil {
+		t.Fatalf("expected typed-nil *sql.DB rejected, got (%v, %v)", got, ok)
+	}
+
+	var typedNilTx *sql.Tx
+	if got, ok := core.TxFromContext(core.WithTx(ctx, typedNilTx)); ok || got != nil {
+		t.Fatalf("expected typed-nil *sql.Tx rejected, got (%v, %v)", got, ok)
 	}
 
 	tx := stubDBTX{}
@@ -69,6 +84,12 @@ func TestValidateSQLIdentifierAndTxContext(t *testing.T) {
 	got, ok := core.TxFromContext(txCtx)
 	if !ok || got == nil {
 		t.Fatalf("expected stub tx from context, got (%v, %v)", got, ok)
+	}
+	if cleared, ok := core.TxFromContext(core.WithTx(txCtx, typedNilDB)); ok || cleared != nil {
+		t.Fatalf("expected typed-nil *sql.DB to clear outer tx, got (%v, %v)", cleared, ok)
+	}
+	if cleared, ok := core.TxFromContext(core.WithTx(txCtx, typedNilTx)); ok || cleared != nil {
+		t.Fatalf("expected typed-nil *sql.Tx to clear outer tx, got (%v, %v)", cleared, ok)
 	}
 }
 
