@@ -17,52 +17,42 @@ type InboundStore struct {
 	store *Store
 }
 
-// RecordIfAbsent inserts (source, eventID) using a plain INSERT so strict data errors surface.
-// When the row already exists and has expired, it deletes and re-inserts on the active
-// caller transaction (when present) or under bounded deadlock retry.
+// RecordIfAbsent atomically inserts (source, eventID) or reclaims an expired row
+// in a single statement so InnoDB acquires an X-lock directly on duplicate keys without
+// S->X lock upgrades or PruneInbound race drops. LAST_INSERT_ID distinguishes fresh (0),
+// reclaimed (1), and active duplicate (2) under both clientFoundRows=false and clientFoundRows=true.
+// When called inside a caller transaction on a duplicate or expired-reclaim key,
+// LAST_INSERT_ID(1)/(2) overwrites the connection's session LAST_INSERT_ID() value.
 func (i *InboundStore) RecordIfAbsent(ctx context.Context, source, eventID string, receivedAt, expiresAt time.Time) (bool, error) {
 	table := i.store.tableName("webhook_inbound_events")
-	nowUTC := receivedAt.UTC()
-	expUTC := expiresAt.UTC()
+	nowUTC := receivedAt.UTC().Truncate(time.Microsecond)
+	expUTC := expiresAt.UTC().Truncate(time.Microsecond)
 
-	insertQuery := fmt.Sprintf(`
+	query := fmt.Sprintf(`
 		INSERT INTO %s (source, event_id, received_at, expires_at)
 		VALUES (?, ?, ?, ?)
+		ON DUPLICATE KEY UPDATE
+			received_at = IF(expires_at <= ?, ?, received_at),
+			expires_at  = IF(expires_at <= ?, IF(LAST_INSERT_ID(1), ?, ?), IF(LAST_INSERT_ID(2), expires_at, expires_at))
 	`, table)
-	deleteExpiredQuery := fmt.Sprintf(`
-		DELETE FROM %s
-		WHERE source = ? AND event_id = ? AND expires_at <= ?
-	`, table)
+
+	args := []any{
+		source, eventID, nowUTC, expUTC,
+		nowUTC, nowUTC,
+		nowUTC, expUTC, expUTC,
+	}
 
 	recordOnce := func(exec core.DBTX) (bool, error) {
-		_, err := exec.ExecContext(ctx, insertQuery, source, eventID, nowUTC, expUTC)
-		if err == nil {
-			return true, nil
-		}
-		if !isDuplicateKeyError(err) {
+		res, err := exec.ExecContext(ctx, query, args...)
+		if err != nil {
 			return false, fmt.Errorf("mysql: record inbound event: %w", err)
 		}
-
-		delRes, err := exec.ExecContext(ctx, deleteExpiredQuery, source, eventID, nowUTC)
+		lastID, err := res.LastInsertId()
 		if err != nil {
-			return false, fmt.Errorf("mysql: delete expired inbound event: %w", err)
+			return false, fmt.Errorf("mysql: inbound last insert id: %w", err)
 		}
-		deleted, err := delRes.RowsAffected()
-		if err != nil {
-			return false, fmt.Errorf("mysql: expired inbound rows affected: %w", err)
-		}
-		if deleted == 0 {
-			return false, nil
-		}
-
-		_, err = exec.ExecContext(ctx, insertQuery, source, eventID, nowUTC, expUTC)
-		if err == nil {
-			return true, nil
-		}
-		if isDuplicateKeyError(err) {
-			return false, nil
-		}
-		return false, fmt.Errorf("mysql: reinsert reclaimed inbound event: %w", err)
+		// 0 = fresh insert, 1 = expired row reclaimed, 2 = active duplicate.
+		return lastID != 2, nil
 	}
 
 	if tx := i.store.txOrNil(ctx); tx != nil {

@@ -244,7 +244,7 @@ func (s *MemoryStore) TryAcquireHalfOpenProbe(_ context.Context, id string, now 
 
 	ep, ok := s.endpoints[id]
 	if !ok {
-		return false, ErrEndpointNotFound
+		return false, nil
 	}
 	if ep.Status != EndpointActive || (ep.CircuitState != CircuitOpen && ep.CircuitState != CircuitHalfOpen) {
 		return false, nil
@@ -525,12 +525,8 @@ func (s *MemoryStore) ReplayDeadByEndpoint(_ context.Context, endpointID string,
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	var replayed int64
-	nowUTC := now.UTC()
+	var candidates []string
 	for _, id := range s.deliveryOrder {
-		if limit > 0 && int(replayed) >= limit {
-			break
-		}
 		d, ok := s.deliveries[id]
 		if !ok || d.Status != DeliveryDead {
 			continue
@@ -538,6 +534,32 @@ func (s *MemoryStore) ReplayDeadByEndpoint(_ context.Context, endpointID string,
 		if endpointID != "" && d.EndpointID != endpointID {
 			continue
 		}
+		candidates = append(candidates, id)
+	}
+	slices.SortFunc(candidates, func(a, b string) int {
+		da, db := s.deliveries[a], s.deliveries[b]
+		if !da.CreatedAt.Equal(db.CreatedAt) {
+			if da.CreatedAt.Before(db.CreatedAt) {
+				return -1
+			}
+			return 1
+		}
+		if a < b {
+			return -1
+		}
+		if a > b {
+			return 1
+		}
+		return 0
+	})
+
+	var replayed int64
+	nowUTC := now.UTC()
+	for _, id := range candidates {
+		if limit > 0 && int(replayed) >= limit {
+			break
+		}
+		d := s.deliveries[id]
 		d.Status = DeliveryPending
 		d.Attempts = 0
 		d.AvailableAt = nowUTC
@@ -553,6 +575,9 @@ func (s *MemoryStore) ReplayDeadByEndpoint(_ context.Context, endpointID string,
 
 // PruneDeliveries removes delivered records older than deliveredBefore and their recorded attempts.
 func (s *MemoryStore) PruneDeliveries(_ context.Context, deliveredBefore time.Time, limit int) (int64, error) {
+	if limit <= 0 {
+		limit = 1000
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -691,12 +716,15 @@ func (s *MemoryStore) DeleteInbound(_ context.Context, source, eventID string) e
 
 // PruneInbound removes expired inbound deduplication markers older than expiredBefore.
 func (s *MemoryStore) PruneInbound(_ context.Context, expiredBefore time.Time, limit int) (int64, error) {
+	if limit <= 0 {
+		limit = 1000
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	var deleted int64
 	for k, ev := range s.inbound {
-		if limit > 0 && int(deleted) >= limit {
+		if int(deleted) >= limit {
 			break
 		}
 		if ev.ExpiresAt.Before(expiredBefore) {

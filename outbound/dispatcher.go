@@ -451,7 +451,7 @@ func NewDispatcher(store core.Store, opts ...DispatcherOption) (*Dispatcher, err
 	}
 
 	if cfg.workerID == "" {
-		cfg.workerID = "webhooks-" + core.GenerateID(cfg.clock.Now())[:12]
+		cfg.workerID = "webhooks-" + core.GenerateID(cfg.clock.Now())
 	}
 	if cfg.concurrency <= 0 {
 		cfg.concurrency = defaultConcurrency

@@ -75,7 +75,7 @@ route.Middleware(webhooks.VerifyWebhook{
 }).Post("/webhooks/orders", func(r *web.Request) *web.Response {
 	ev, _ := inbound.VerifiedEventFromContext(r.Context())
 	_ = ev.Body
-	return web.JSON(200, map[string]bool{"ok": true})
+	return web.JSON(map[string]bool{"ok": true})
 })
 ```
 

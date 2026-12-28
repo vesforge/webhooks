@@ -415,7 +415,7 @@ func (e *EndpointStore) RecordEndpointFailure(ctx context.Context, id string, po
 		          created_at, updated_at
 	`, e.store.tableName("webhook_endpoints"))
 
-	row := e.store.db.QueryRowContext(ctx, query, id, policy.FailureThreshold, openUntil, policy.AutoDisableThreshold, safeReason, nowUTC)
+	row := e.store.txOrDB(ctx).QueryRowContext(ctx, query, id, policy.FailureThreshold, openUntil, policy.AutoDisableThreshold, safeReason, nowUTC)
 	ep, err := scanEndpointRow(row)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -443,7 +443,7 @@ func (e *EndpointStore) TryAcquireHalfOpenProbe(ctx context.Context, id string, 
 		  AND (circuit_open_until IS NULL OR circuit_open_until <= $1)
 	`, e.store.tableName("webhook_endpoints"))
 
-	res, err := e.store.db.ExecContext(ctx, query, nowUTC, probeUntil, id)
+	res, err := e.store.txOrDB(ctx).ExecContext(ctx, query, nowUTC, probeUntil, id)
 	if err != nil {
 		return false, fmt.Errorf("postgres: try acquire half-open probe: %w", err)
 	}

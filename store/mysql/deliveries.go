@@ -159,7 +159,9 @@ func (d *DeliveryStore) ClaimBatch(ctx context.Context, workerID string, limit i
 
 	var claimed []core.Delivery
 	err := d.store.retryDeadlock(ctx, func() error {
-		tx, err := d.store.db.BeginTx(ctx, nil)
+		// Use READ COMMITTED to disable InnoDB gap locks on secondary-index
+		// FOR UPDATE SKIP LOCKED scans and prevent Error 1213 deadlocks.
+		tx, err := d.store.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 		if err != nil {
 			return fmt.Errorf("mysql: begin claim tx: %w", err)
 		}

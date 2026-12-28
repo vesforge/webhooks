@@ -837,10 +837,10 @@ func TestInboundStoreInsertIgnoreFirstReclaimAndDeadlockRetry(t *testing.T) {
 				if strings.Contains(query, "INSERT IGNORE") {
 					t.Fatalf("must not use INSERT IGNORE, got: %s", query)
 				}
-				if !strings.Contains(query, "INSERT INTO") {
-					t.Fatalf("expected plain INSERT first, got: %s", query)
+				if !strings.Contains(query, "ON DUPLICATE KEY UPDATE") {
+					t.Fatalf("expected atomic ON DUPLICATE KEY UPDATE, got: %s", query)
 				}
-				return driver.RowsAffected(1), nil
+				return mockLastIDResult{lastID: 0, affected: 1}, nil
 			},
 		}
 		db := newMockSQLDB(t, state)
@@ -855,18 +855,13 @@ func TestInboundStoreInsertIgnoreFirstReclaimAndDeadlockRetry(t *testing.T) {
 		}
 	})
 
-	t.Run("duplicate non-expired runs INSERT(1062) then DELETE(0) and returns false", func(t *testing.T) {
-		dupErr := errors.New("Error 1062 (23000): Duplicate entry 'stripe-evt_dup' for key 'PRIMARY'")
+	t.Run("duplicate non-expired returns false when LastInsertId==2", func(t *testing.T) {
 		state := &mockDBState{
 			execFn: func(query string, _ []driver.NamedValue, _ bool) (driver.Result, error) {
-				norm := strings.Join(strings.Fields(query), " ")
-				if strings.Contains(norm, "INSERT INTO") {
-					return nil, dupErr
+				if !strings.Contains(query, "ON DUPLICATE KEY UPDATE") {
+					t.Fatalf("expected atomic ON DUPLICATE KEY UPDATE, got: %s", query)
 				}
-				if strings.Contains(norm, "DELETE FROM `webhook_inbound_events` WHERE source = ? AND event_id = ? AND expires_at <= ?") {
-					return driver.RowsAffected(0), nil
-				}
-				return nil, errors.New("unexpected query")
+				return mockLastIDResult{lastID: 2, affected: 0}, nil
 			},
 		}
 		db := newMockSQLDB(t, state)
@@ -876,30 +871,21 @@ func TestInboundStoreInsertIgnoreFirstReclaimAndDeadlockRetry(t *testing.T) {
 		if err != nil || ok {
 			t.Fatalf("RecordIfAbsent = (%v, %v), want (false, nil)", ok, err)
 		}
-		if len(state.queries) != 2 || !strings.Contains(state.queries[0].query, "INSERT INTO") || !strings.Contains(state.queries[1].query, "DELETE FROM") {
-			t.Fatalf("unexpected query sequence: %+v", state.queries)
+		if len(state.queries) != 1 {
+			t.Fatalf("expected single atomic query, got %d", len(state.queries))
 		}
 	})
 
-	t.Run("expired reclaim runs INSERT(1062) -> DELETE(1) -> INSERT(1)", func(t *testing.T) {
-		dupErr := errors.New("Error 1062 (23000): Duplicate entry 'stripe-evt_exp' for key 'PRIMARY'")
-		insertCalls := 0
+	t.Run("expired reclaim returns true when LastInsertId==1", func(t *testing.T) {
 		state := &mockDBState{
 			execFn: func(query string, _ []driver.NamedValue, inTx bool) (driver.Result, error) {
 				if inTx {
 					t.Fatal("expected autocommit reclaim")
 				}
-				if strings.Contains(query, "INSERT INTO") {
-					insertCalls++
-					if insertCalls == 1 {
-						return nil, dupErr
-					}
-					return driver.RowsAffected(1), nil
+				if !strings.Contains(query, "LAST_INSERT_ID(1)") {
+					t.Fatalf("expected LAST_INSERT_ID(1) reclaim sentinel, got: %s", query)
 				}
-				if strings.Contains(query, "DELETE FROM `webhook_inbound_events`") {
-					return driver.RowsAffected(1), nil
-				}
-				return nil, errors.New("unexpected query")
+				return mockLastIDResult{lastID: 1, affected: 2}, nil
 			},
 		}
 		db := newMockSQLDB(t, state)
@@ -909,35 +895,21 @@ func TestInboundStoreInsertIgnoreFirstReclaimAndDeadlockRetry(t *testing.T) {
 		if err != nil || !ok {
 			t.Fatalf("RecordIfAbsent = (%v, %v), want (true, nil)", ok, err)
 		}
-		if len(state.queries) != 3 {
-			t.Fatalf("expected 3 queries (INSERT, DELETE, INSERT), got %d", len(state.queries))
-		}
-		if !strings.Contains(state.queries[0].query, "INSERT INTO") ||
-			!strings.Contains(state.queries[1].query, "DELETE FROM") ||
-			!strings.Contains(state.queries[2].query, "INSERT INTO") {
-			t.Fatalf("unexpected query order: %+v", state.queries)
+		if len(state.queries) != 1 {
+			t.Fatalf("expected single atomic query, got %d", len(state.queries))
 		}
 	})
 
 	t.Run("external tx reclaims expired marker inside caller tx without deadlock retry", func(t *testing.T) {
-		dupErr := errors.New("Error 1062 (23000): Duplicate entry 'stripe-evt_tx' for key 'PRIMARY'")
-		insertCalls := 0
 		state := &mockDBState{
 			execFn: func(query string, _ []driver.NamedValue, inTx bool) (driver.Result, error) {
 				if !inTx {
 					t.Fatal("expected exec inside caller tx")
 				}
-				if strings.Contains(query, "INSERT INTO") {
-					insertCalls++
-					if insertCalls == 1 {
-						return nil, dupErr
-					}
-					return driver.RowsAffected(1), nil
+				if !strings.Contains(query, "ON DUPLICATE KEY UPDATE") {
+					t.Fatalf("expected ON DUPLICATE KEY UPDATE, got: %s", query)
 				}
-				if strings.Contains(query, "DELETE FROM `webhook_inbound_events`") {
-					return driver.RowsAffected(1), nil
-				}
-				return nil, errors.New("unexpected query")
+				return mockLastIDResult{lastID: 1, affected: 2}, nil
 			},
 		}
 		db := newMockSQLDB(t, state)
@@ -953,32 +925,20 @@ func TestInboundStoreInsertIgnoreFirstReclaimAndDeadlockRetry(t *testing.T) {
 		if err != nil || !ok {
 			t.Fatalf("RecordIfAbsent in tx = (%v, %v), want (true, nil)", ok, err)
 		}
-		if len(state.queries) != 3 {
-			t.Fatalf("expected 3 queries (INSERT, DELETE, INSERT) in caller tx, got %d", len(state.queries))
+		if len(state.queries) != 1 {
+			t.Fatalf("expected single atomic query in caller tx, got %d", len(state.queries))
 		}
 	})
 
 	t.Run("reclaim retries 1213 deadlock and returns ErrDeadlockRetryExhausted on exhaustion", func(t *testing.T) {
-		dupErr := errors.New("Error 1062 (23000): Duplicate entry 'stripe-evt_dl' for key 'PRIMARY'")
-		deleteCalls := 0
-		insertCalls := 0
+		calls := 0
 		state := &mockDBState{
-			execFn: func(query string, _ []driver.NamedValue, _ bool) (driver.Result, error) {
-				if strings.Contains(query, "INSERT INTO") {
-					insertCalls++
-					if insertCalls <= 2 {
-						return nil, dupErr
-					}
-					return driver.RowsAffected(1), nil
+			execFn: func(_ string, _ []driver.NamedValue, _ bool) (driver.Result, error) {
+				calls++
+				if calls == 1 {
+					return nil, errors.New("Error 1213 (40001): Deadlock found")
 				}
-				if strings.Contains(query, "DELETE FROM") {
-					deleteCalls++
-					if deleteCalls == 1 {
-						return nil, errors.New("Error 1213 (40001): Deadlock found")
-					}
-					return driver.RowsAffected(1), nil
-				}
-				return driver.RowsAffected(1), nil
+				return mockLastIDResult{lastID: 1, affected: 2}, nil
 			},
 		}
 		db := newMockSQLDB(t, state)
@@ -992,10 +952,7 @@ func TestInboundStoreInsertIgnoreFirstReclaimAndDeadlockRetry(t *testing.T) {
 		// Exhaust retries on persistent 1213.
 		attempts := 0
 		stateExhaust := &mockDBState{
-			execFn: func(query string, _ []driver.NamedValue, _ bool) (driver.Result, error) {
-				if strings.Contains(query, "INSERT INTO") {
-					return nil, dupErr
-				}
+			execFn: func(_ string, _ []driver.NamedValue, _ bool) (driver.Result, error) {
 				attempts++
 				return nil, errors.New("Error 1213 (40001): Deadlock found")
 			},
@@ -1110,4 +1067,53 @@ func TestHasMySQLErrorNumberAndChunkedPruneInbound(t *testing.T) {
 	if deleteCalls != 2 || deleted != 2 {
 		t.Fatalf("expected 2 chunked DELETE calls and deleted=2, got calls=%d deleted=%d", deleteCalls, deleted)
 	}
+
+	// RecordEndpointFailure and TryAcquireHalfOpenProbe must honor core.WithTx.
+	var sawFailInTx, sawProbeInTx bool
+	txState := &mockDBState{
+		queryFn: func(_ string, _ []driver.NamedValue, inTx bool) (driver.Rows, error) {
+			sawFailInTx = inTx
+			now := time.Now().UTC()
+			return &mockRows{
+				cols: []string{"id", "url", "secret", "previous_secret", "previous_secret_expires_at", "event_types", "status", "consecutive_failures", "circuit_state", "circuit_open_until", "disabled_at", "disabled_reason", "metadata", "created_at", "updated_at"},
+				data: [][]driver.Value{{"ep-1", "https://example.com/hook", "sec", "", nil, []byte(`["order.paid"]`), "active", int64(1), "closed", nil, nil, "", []byte(`{}`), now, now}},
+			}, nil
+		},
+		execFn: func(query string, _ []driver.NamedValue, inTx bool) (driver.Result, error) {
+			if strings.Contains(query, "circuit_state = 'half_open'") {
+				sawProbeInTx = inTx
+			}
+			return driver.RowsAffected(1), nil
+		},
+	}
+	txDB := newMockSQLDB(t, txState)
+	txStore, _ := New(txDB)
+	extTx, err := txDB.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	defer func() { _ = extTx.Rollback() }()
+	txCtx := core.WithTx(context.Background(), extTx)
+	if _, err := txStore.RecordEndpointFailure(txCtx, "ep-1", core.FailurePolicy{FailureThreshold: 3, Cooldown: time.Minute}, time.Now().UTC()); err != nil {
+		t.Fatalf("RecordEndpointFailure in tx: %v", err)
+	}
+	if _, err := txStore.TryAcquireHalfOpenProbe(txCtx, "ep-1", time.Now().UTC(), 30*time.Second); err != nil {
+		t.Fatalf("TryAcquireHalfOpenProbe in tx: %v", err)
+	}
+	if !sawFailInTx || !sawProbeInTx {
+		t.Fatalf("expected RecordEndpointFailure (%v) and TryAcquireHalfOpenProbe (%v) in caller tx", sawFailInTx, sawProbeInTx)
+	}
+	for _, q := range txState.queries {
+		if !q.inTx {
+			t.Fatalf("expected all queries in caller tx, saw non-tx query: %s", q.query)
+		}
+	}
 }
+
+type mockLastIDResult struct {
+	lastID   int64
+	affected int64
+}
+
+func (r mockLastIDResult) LastInsertId() (int64, error) { return r.lastID, nil }
+func (r mockLastIDResult) RowsAffected() (int64, error) { return r.affected, nil }

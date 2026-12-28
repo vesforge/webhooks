@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"os"
+	"strings"
 	"testing"
+	"time"
 
 	_ "github.com/go-sql-driver/mysql"
 
@@ -51,4 +53,41 @@ func TestMySQLIntegration(t *testing.T) {
 	}
 
 	runWebhooksIntegrationSuite(t, db, store, reset)
+
+	for _, cfr := range []string{"true", "false"} {
+		t.Run("InboundDedup_clientFoundRows="+cfr, func(t *testing.T) {
+			sep := "&"
+			if !strings.Contains(dsn, "?") {
+				sep = "?"
+			}
+			cfrDB, err := sql.Open("mysql", dsn+sep+"clientFoundRows="+cfr)
+			if err != nil {
+				t.Fatalf("sql.Open clientFoundRows=%s: %v", cfr, err)
+			}
+			t.Cleanup(func() { _ = cfrDB.Close() })
+			cfrDB.SetMaxOpenConns(1)
+			cfrStore, err := mysql.New(cfrDB, mysql.WithTablePrefix("it"))
+			if err != nil {
+				t.Fatalf("mysql.New: %v", err)
+			}
+			reset(t)
+			ts := time.Now().UTC().Truncate(time.Microsecond)
+			in := cfrStore.Inbound()
+			if ok, err := in.RecordIfAbsent(ctx, "stripe", "Evt-A", ts, ts.Add(time.Hour)); err != nil || !ok {
+				t.Fatalf("fresh insert: ok=%v err=%v", ok, err)
+			}
+			if ok, err := in.RecordIfAbsent(ctx, "stripe", "Evt-A", ts, ts.Add(time.Hour)); err != nil || ok {
+				t.Fatalf("active duplicate: ok=%v err=%v", ok, err)
+			}
+			if ok, err := in.RecordIfAbsent(ctx, "stripe", "evt-a", ts, ts.Add(time.Hour)); err != nil || !ok {
+				t.Fatalf("case-distinct id: ok=%v err=%v", ok, err)
+			}
+			if ok, err := in.RecordIfAbsent(ctx, "stripe", "Evt-A", ts.Add(2*time.Hour), ts.Add(3*time.Hour)); err != nil || !ok {
+				t.Fatalf("expired reclaim: ok=%v err=%v", ok, err)
+			}
+			if ok, err := in.RecordIfAbsent(ctx, "stripe", "Evt-B", ts.Add(2*time.Hour), ts.Add(3*time.Hour)); err != nil || !ok {
+				t.Fatalf("fresh after reclaim: ok=%v err=%v", ok, err)
+			}
+		})
+	}
 }

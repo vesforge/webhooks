@@ -13,9 +13,9 @@ jobs:
   test-core:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v6
         with:
           go-version: '1.23'
           cache: false
@@ -27,9 +27,14 @@ jobs:
         run: go test -race -count=1 -coverprofile=coverage.out -v ./...
 
       - name: Lint
-        uses: golangci/golangci-lint-action@v7
+        uses: golangci/golangci-lint-action@v9
         with:
           version: v2.13.2
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27'
+          cache: false
 
       - name: Vulnerability Check
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
@@ -42,9 +47,9 @@ jobs:
     env:
       GOTOOLCHAIN: auto
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v6
         with:
           go-version: '1.27'
           cache-dependency-path: laravel/go.sum
@@ -93,9 +98,9 @@ jobs:
       POSTGRES_DSN: postgres://postgres:postgres@127.0.0.1:5432/webhooks_test?sslmode=disable
       MYSQL_DSN: root:root@tcp(127.0.0.1:3306)/webhooks_test?parseTime=true&loc=UTC
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v6
         with:
           go-version: '1.23'
           cache-dependency-path: integration/go.sum
@@ -103,15 +108,20 @@ jobs:
       - name: Vet
         run: go vet ./...
 
+      - name: Integration Tests
+        run: go test -race -v -count=1 ./...
+
       - name: Lint
-        uses: golangci/golangci-lint-action@v7
+        uses: golangci/golangci-lint-action@v9
         with:
           version: v2.13.2
           working-directory: integration
           args: --config=../.golangci.yml
 
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27'
+          cache: false
+
       - name: Vulnerability Check
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
-
-      - name: Integration Tests
-        run: go test -race -v -count=1 ./...

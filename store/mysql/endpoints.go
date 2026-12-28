@@ -433,24 +433,17 @@ func (e *EndpointStore) RecordEndpointFailure(ctx context.Context, id string, po
 
 	policy.DisableReason = core.SanitizeUTF8(policy.DisableReason, 4096)
 
-	var updated core.Endpoint
-	err := e.store.retryDeadlock(ctx, func() error {
-		tx, err := e.store.db.BeginTx(ctx, nil)
-		if err != nil {
-			return fmt.Errorf("mysql: begin endpoint failure tx: %w", err)
-		}
-		defer func() { _ = tx.Rollback() }()
-
-		ep, err := scanEndpoint(tx.QueryRowContext(ctx, selectQuery, id))
+	applyFailure := func(exec core.DBTX) (core.Endpoint, error) {
+		ep, err := scanEndpoint(exec.QueryRowContext(ctx, selectQuery, id))
 		if errors.Is(err, sql.ErrNoRows) {
-			return core.ErrEndpointNotFound
+			return core.Endpoint{}, core.ErrEndpointNotFound
 		}
 		if err != nil {
-			return fmt.Errorf("mysql: lock endpoint for failure: %w", err)
+			return core.Endpoint{}, fmt.Errorf("mysql: lock endpoint for failure: %w", err)
 		}
 
 		tr := policy.Apply(ep, now)
-		if _, err := tx.ExecContext(ctx, updateQuery,
+		if _, err := exec.ExecContext(ctx, updateQuery,
 			string(tr.Endpoint.Status),
 			tr.Endpoint.ConsecutiveFailures,
 			string(tr.Endpoint.CircuitState),
@@ -460,12 +453,31 @@ func (e *EndpointStore) RecordEndpointFailure(ctx context.Context, id string, po
 			tr.Endpoint.UpdatedAt,
 			id,
 		); err != nil {
-			return fmt.Errorf("mysql: update endpoint failure: %w", err)
+			return core.Endpoint{}, fmt.Errorf("mysql: update endpoint failure: %w", err)
+		}
+		return tr.Endpoint, nil
+	}
+
+	if tx := e.store.txOrNil(ctx); tx != nil {
+		return applyFailure(tx)
+	}
+
+	var updated core.Endpoint
+	err := e.store.retryDeadlock(ctx, func() error {
+		tx, err := e.store.db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("mysql: begin endpoint failure tx: %w", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		ep, err := applyFailure(tx)
+		if err != nil {
+			return err
 		}
 		if err := tx.Commit(); err != nil {
 			return fmt.Errorf("mysql: commit endpoint failure tx: %w", err)
 		}
-		updated = tr.Endpoint
+		updated = ep
 		return nil
 	})
 	if err != nil {
@@ -494,7 +506,7 @@ func (e *EndpointStore) TryAcquireHalfOpenProbe(ctx context.Context, id string, 
 		  AND (circuit_open_until IS NULL OR circuit_open_until <= ?)
 	`, e.store.tableName("webhook_endpoints"))
 
-	res, err := e.store.db.ExecContext(ctx, query, leaseUntil, nowUTC, id, nowUTC)
+	res, err := e.store.txOrDB(ctx).ExecContext(ctx, query, leaseUntil, nowUTC, id, nowUTC)
 	if err != nil {
 		return false, fmt.Errorf("mysql: try acquire half-open probe: %w", err)
 	}

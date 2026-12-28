@@ -16,7 +16,7 @@ Production-grade **Inbound Webhook Verification** and **SSRF-Hardened Outbound W
 | `inbound` | Signature verifiers (Standard Webhooks, Stripe, GitHub, Shopify, HMAC), `StripeJSONIDExtractor`, `net/http` middleware, and `Deduplicator` |
 | `outbound` | SSRF-hardened `SafeClient`/`SafeTransport`, Standard Webhooks v1 signer, transactional `Enqueue`, and `Dispatcher` |
 | `store/postgres` | PostgreSQL `database/sql` store (`FOR UPDATE SKIP LOCKED`, quoted identifiers, schema/prefix options, comment-aware `Migrate`) |
-| `store/mysql` | MySQL 8+ / MariaDB 10.6+ `database/sql` store (`FOR UPDATE SKIP LOCKED`, `INSERT IGNORE`, backtick-quoted identifiers, prefix option, comment-aware `Migrate`) |
+| `store/mysql` | MySQL 8+ / MariaDB 10.6+ `database/sql` store (`FOR UPDATE SKIP LOCKED`, atomic `INSERT ... ON DUPLICATE KEY UPDATE` dedup, plain `INSERT` + Error 1062 detection, backtick-quoted identifiers, prefix option, comment-aware `Migrate`) |
 | `migrations` | Embedded PostgreSQL and MySQL DDL (`//go:embed`) |
 | `laravel` | Thin `go.laravel.com v0.7.0` adapter sub-module (`VerifyWebhook` middleware, `webhooks:dispatch`, `webhooks:replay`, `webhooks:prune`) |
 | `integration` | Real PostgreSQL 16 (`pgx/v5`) and MySQL 8.4 (`go-sql-driver/mysql`) integration test suite |

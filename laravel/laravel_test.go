@@ -1269,4 +1269,20 @@ func TestDispatchCommandConfigWiringAndNilPool(t *testing.T) {
 	if _, err := safeResolveDB(nil, ""); !errors.Is(err, ErrDatabaseUnavailable) {
 		t.Fatalf("expected ErrDatabaseUnavailable for nil context, got %v", err)
 	}
+
+	// Ended Laravel transaction must surface db.ErrTransactionEnded rather than falling back to pool.
+	var endedCtx context.Context
+	if err := db.Transaction(appCtx, func(txCtx context.Context) error {
+		endedCtx = txCtx
+		return nil
+	}); err != nil {
+		t.Fatalf("db.Transaction: %v", err)
+	}
+	st, err := StoresFromContext(appCtx, Config{})
+	if err != nil {
+		t.Fatalf("StoresFromContext: %v", err)
+	}
+	if _, err := st.RecordIfAbsent(endedCtx, "stripe", "evt-ended", time.Now(), time.Now().Add(time.Hour)); !errors.Is(err, db.ErrTransactionEnded) {
+		t.Fatalf("expected ErrTransactionEnded on stale txCtx, got %v", err)
+	}
 }

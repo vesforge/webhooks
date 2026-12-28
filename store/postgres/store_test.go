@@ -683,3 +683,41 @@ func TestInboundStoreRecordIfAbsentTxAndPrune(t *testing.T) {
 		t.Fatalf("PruneInbound = (%d, %v), want (4, nil)", deleted, err)
 	}
 }
+
+func TestEndpointMutationsHonorContextTx(t *testing.T) {
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	var sawFailureInTx, sawProbeInTx bool
+	state := &mockDBState{
+		queryFn: func(_ string, _ []driver.NamedValue, inTx bool) (driver.Rows, error) {
+			sawFailureInTx = inTx
+			return &mockRows{
+				cols: endpointCols(),
+				data: [][]driver.Value{{
+					"ep-1", "https://example.com/hook", "sec", "", nil,
+					[]byte(`["order.paid"]`), "active", int64(1), "closed", nil, nil, "", []byte(`{}`), now, now,
+				}},
+			}, nil
+		},
+		execFn: func(_ string, _ []driver.NamedValue, inTx bool) (driver.Result, error) {
+			sawProbeInTx = inTx
+			return driver.RowsAffected(1), nil
+		},
+	}
+	db := newMockSQLDB(t, state)
+	store, _ := New(db)
+	tx, err := db.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	txCtx := core.WithTx(context.Background(), tx)
+	if _, err := store.RecordEndpointFailure(txCtx, "ep-1", core.FailurePolicy{FailureThreshold: 3, Cooldown: time.Minute}, now); err != nil {
+		t.Fatalf("RecordEndpointFailure: %v", err)
+	}
+	if _, err := store.TryAcquireHalfOpenProbe(txCtx, "ep-1", now, 30*time.Second); err != nil {
+		t.Fatalf("TryAcquireHalfOpenProbe: %v", err)
+	}
+	if !sawFailureInTx || !sawProbeInTx {
+		t.Fatalf("expected both RecordEndpointFailure (%v) and TryAcquireHalfOpenProbe (%v) to honor ctx tx", sawFailureInTx, sawProbeInTx)
+	}
+}

@@ -1253,6 +1253,22 @@ func (s *markDeliveredErrStore) MarkDelivered(context.Context, string, string, t
 	return s.err
 }
 
+func TestDispatcherDefaultWorkerIDHasEntropy(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC))
+	store := core.NewMemoryStore()
+	d1, err := NewDispatcher(store, WithClock(clk))
+	if err != nil {
+		t.Fatalf("NewDispatcher 1: %v", err)
+	}
+	d2, err := NewDispatcher(store, WithClock(clk))
+	if err != nil {
+		t.Fatalf("NewDispatcher 2: %v", err)
+	}
+	if d1.workerID == d2.workerID || len(d1.workerID) <= len("webhooks-")+12 {
+		t.Fatalf("expected distinct full-entropy default workerIDs, got %q and %q", d1.workerID, d2.workerID)
+	}
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {

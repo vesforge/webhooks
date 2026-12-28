@@ -6,7 +6,7 @@
 - `github.com/vesforge/webhooks/inbound` — Standard Webhooks v1, Stripe, GitHub, Shopify, and generic HMAC verifiers, `net/http` middleware, and post-auth `Deduplicator`.
 - `github.com/vesforge/webhooks/outbound` — SSRF-hardened `http.Client`/`http.Transport`, Standard Webhooks v1 signer, transactional `Enqueue`, and `Dispatcher` with leases, backoff+jitter, circuit breaker, and DLQ.
 - `github.com/vesforge/webhooks/store/postgres` — PostgreSQL `database/sql` store (`FOR UPDATE SKIP LOCKED`, `WithSchema`, `WithTablePrefix`, `WithTxExtractor`, `Migrate`).
-- `github.com/vesforge/webhooks/store/mysql` — MySQL 8+ `database/sql` store (`FOR UPDATE SKIP LOCKED`, `INSERT IGNORE`, `WithTablePrefix`, `WithTxExtractor`, `Migrate`).
+- `github.com/vesforge/webhooks/store/mysql` — MySQL 8+ `database/sql` store (`FOR UPDATE SKIP LOCKED`, atomic `INSERT ... ON DUPLICATE KEY UPDATE` dedup, plain `INSERT` + Error 1062 detection, `WithTablePrefix`, `WithTxExtractor`, `Migrate`).
 - `github.com/vesforge/webhooks/migrations` — embedded SQL migrations (`PostgresFS`, `MySQLFS`).
 - `github.com/vesforge/webhooks/laravel` — thin adapter sub-module for `go.laravel.com v0.7.0` (`package webhooks`).
 - `github.com/vesforge/webhooks/integration` — real PostgreSQL and MySQL integration test suite (`POSTGRES_DSN`, `MYSQL_DSN`).
