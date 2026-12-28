@@ -2,6 +2,7 @@ package core
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
 	"time"
 )
@@ -113,6 +114,20 @@ func (ep Endpoint) LogValue() slog.Value {
 	)
 }
 
+// String redacts signing secrets when an Endpoint is formatted with fmt.
+func (ep Endpoint) String() string {
+	secret := ""
+	if ep.Secret != "" {
+		secret = "[REDACTED]"
+	}
+	prevSecret := ""
+	if ep.PreviousSecret != "" {
+		prevSecret = "[REDACTED]"
+	}
+	return fmt.Sprintf("Endpoint{ID:%q URL:%q Secret:%q PreviousSecret:%q Status:%q CircuitState:%q ConsecutiveFailures:%d}",
+		ep.ID, ep.URL, secret, prevSecret, ep.Status, ep.CircuitState, ep.ConsecutiveFailures)
+}
+
 // Delivery represents a queued or processed outbound webhook delivery record.
 type Delivery struct {
 	ID          string
@@ -199,7 +214,7 @@ func (p FailurePolicy) Apply(ep Endpoint, now time.Time) FailureTransition {
 		ep.CircuitOpenUntil = &openUntil
 		tr.CircuitOpened = true
 	}
-	if p.AutoDisableThreshold > 0 && ep.ConsecutiveFailures >= p.AutoDisableThreshold {
+	if p.AutoDisableThreshold > 0 && ep.Status != EndpointDisabled && ep.ConsecutiveFailures >= p.AutoDisableThreshold {
 		ep.Status = EndpointDisabled
 		disabledAt := nowUTC
 		ep.DisabledAt = &disabledAt

@@ -254,7 +254,7 @@ func (e *EndpointStore) RecordEndpointSuccess(ctx context.Context, id string, no
 		WHERE id = $1
 	`, e.store.tableName("webhook_endpoints"))
 
-	res, err := e.store.db.ExecContext(ctx, query, id, now.UTC())
+	res, err := e.store.txOrDB(ctx).ExecContext(ctx, query, id, now.UTC())
 	if err != nil {
 		return fmt.Errorf("postgres: record endpoint success: %w", err)
 	}
@@ -396,15 +396,15 @@ func (e *EndpointStore) RecordEndpointFailure(ctx context.Context, id string, po
 		        ELSE circuit_open_until
 		    END,
 		    status = CASE
-		        WHEN $4 > 0 AND consecutive_failures + 1 >= $4 THEN 'disabled'
+		        WHEN status <> 'disabled' AND $4 > 0 AND consecutive_failures + 1 >= $4 THEN 'disabled'
 		        ELSE status
 		    END,
 		    disabled_at = CASE
-		        WHEN $4 > 0 AND consecutive_failures + 1 >= $4 THEN $6
+		        WHEN status <> 'disabled' AND $4 > 0 AND consecutive_failures + 1 >= $4 THEN $6
 		        ELSE disabled_at
 		    END,
 		    disabled_reason = CASE
-		        WHEN $4 > 0 AND consecutive_failures + 1 >= $4 THEN $5
+		        WHEN status <> 'disabled' AND $4 > 0 AND consecutive_failures + 1 >= $4 THEN $5
 		        ELSE disabled_reason
 		    END,
 		    updated_at = $6

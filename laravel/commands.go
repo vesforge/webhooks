@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	laravel "go.laravel.com"
@@ -89,6 +90,31 @@ func (cmd *dispatchCommand) Run(ctx context.Context, c *console.Console) error {
 	}
 	if cmd.cfg.AllowLoopbackForTesting {
 		opts = append(opts, outbound.WithAllowLoopbackForTesting(true))
+	}
+	if cmd.cfg.Concurrency > 0 {
+		opts = append(opts, outbound.WithConcurrency(cmd.cfg.Concurrency))
+	}
+	if cmd.cfg.JitterFraction != nil {
+		opts = append(opts, outbound.WithJitterFraction(*cmd.cfg.JitterFraction))
+	}
+	if cmd.cfg.DefaultMaxAttempts > 0 {
+		opts = append(opts, outbound.WithDefaultMaxAttempts(cmd.cfg.DefaultMaxAttempts))
+	}
+	if len(cmd.cfg.BlockedCIDRs) > 0 {
+		opts = append(opts, outbound.WithBlockedCIDRs(cmd.cfg.BlockedCIDRs...))
+	}
+	if cmd.cfg.Logger != nil {
+		opts = append(opts, outbound.WithLogger(cmd.cfg.Logger))
+	}
+	if cmd.cfg.ErrorHandler != nil {
+		opts = append(opts, outbound.WithErrorHandler(cmd.cfg.ErrorHandler))
+	} else if cmd.cfg.Logger == nil {
+		var errMu sync.Mutex
+		opts = append(opts, outbound.WithErrorHandler(func(err error) {
+			errMu.Lock()
+			c.Errorf("webhook dispatcher error: %v", err)
+			errMu.Unlock()
+		}))
 	}
 	opts = append(opts, cmd.extraOpts...)
 
@@ -255,6 +281,7 @@ type pruneCommand struct {
 	cfg           Config
 	limit         int
 	olderThan     time.Duration
+	olderThanSet  bool
 	storeOverride core.Store
 	clock         core.Clock
 }
@@ -270,8 +297,18 @@ func (cmd *pruneCommand) Flags(flags *flag.FlagSet) {
 	if defaultAge <= 0 {
 		defaultAge = defaultPruneAfter
 	}
+	cmd.olderThan = defaultAge
+	cmd.olderThanSet = false
 	flags.IntVar(&cmd.limit, "limit", defaultPruneLimit, "Maximum rows deleted per batch")
-	flags.DurationVar(&cmd.olderThan, "older-than", defaultAge, "Delete delivered deliveries older than this duration")
+	flags.Func("older-than", "Delete delivered deliveries older than this duration (default "+defaultAge.String()+")", func(s string) error {
+		d, err := time.ParseDuration(s)
+		if err != nil {
+			return err
+		}
+		cmd.olderThan = d
+		cmd.olderThanSet = true
+		return nil
+	})
 }
 
 func (cmd *pruneCommand) Run(ctx context.Context, c *console.Console) error {
@@ -279,7 +316,7 @@ func (cmd *pruneCommand) Run(ctx context.Context, c *console.Console) error {
 	if olderThan < 0 {
 		return errors.New("webhooks:prune: -older-than must be non-negative")
 	}
-	if olderThan == 0 {
+	if !cmd.olderThanSet && olderThan == 0 {
 		olderThan = cmd.cfg.PruneAfter
 		if olderThan <= 0 {
 			olderThan = defaultPruneAfter

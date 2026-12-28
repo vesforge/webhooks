@@ -66,11 +66,13 @@ func (i *InboundStore) PruneInbound(ctx context.Context, expiredBefore time.Time
 			FROM %s
 			WHERE expires_at < $1
 			LIMIT $2
+			FOR UPDATE SKIP LOCKED
 		)
 		DELETE FROM %s AS e
 		USING doomed
 		WHERE e.source = doomed.source
 		  AND e.event_id = doomed.event_id
+		  AND e.expires_at < $1
 	`, table, table)
 
 	res, err := i.store.db.ExecContext(ctx, query, expiredBefore.UTC(), limit)

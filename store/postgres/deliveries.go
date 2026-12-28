@@ -31,6 +31,16 @@ func (d *DeliveryStore) InsertDeliveries(ctx context.Context, deliveries []core.
 
 	table := d.store.tableName("webhook_deliveries")
 	exec := d.store.txOrDB(ctx)
+	var ownedTx *sql.Tx
+	if len(deliveries) > insertBatchSize && exec == d.store.db {
+		var err error
+		ownedTx, err = d.store.db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("postgres: begin insert deliveries tx: %w", err)
+		}
+		defer func() { _ = ownedTx.Rollback() }()
+		exec = ownedTx
+	}
 	nowFallback := time.Now().UTC()
 
 	for start := 0; start < len(deliveries); start += insertBatchSize {
@@ -81,11 +91,15 @@ func (d *DeliveryStore) InsertDeliveries(ctx context.Context, deliveries []core.
 				base+1, base+2, base+3, base+4, base+5, base+6, base+7,
 				base+8, base+9, base+10, base+11, base+12, base+13, base+14,
 			))
+			payload := del.Payload
+			if payload == nil {
+				payload = []byte{}
+			}
 			args = append(args,
 				id,
 				del.EndpointID,
 				del.EventType,
-				del.Payload,
+				payload,
 				headersJSON,
 				string(status),
 				del.Attempts,
@@ -109,6 +123,11 @@ func (d *DeliveryStore) InsertDeliveries(ctx context.Context, deliveries []core.
 
 		if _, err := exec.ExecContext(ctx, query, args...); err != nil {
 			return fmt.Errorf("postgres: insert deliveries: %w", err)
+		}
+	}
+	if ownedTx != nil {
+		if err := ownedTx.Commit(); err != nil {
+			return fmt.Errorf("postgres: commit insert deliveries tx: %w", err)
 		}
 	}
 	return nil
@@ -398,7 +417,7 @@ func (d *DeliveryStore) Replay(ctx context.Context, deliveryID string, now time.
 		WHERE id = $1 AND status = 'dead'
 	`, d.store.tableName("webhook_deliveries"))
 
-	res, err := d.store.db.ExecContext(ctx, query, deliveryID, now.UTC())
+	res, err := d.store.txOrDB(ctx).ExecContext(ctx, query, deliveryID, now.UTC())
 	if err != nil {
 		return fmt.Errorf("postgres: replay delivery: %w", err)
 	}
@@ -450,7 +469,7 @@ func (d *DeliveryStore) ReplayDeadByEndpoint(ctx context.Context, endpointID str
 		WHERE d.id = target.id
 	`, table, endpointClause, limitClause, table)
 
-	res, err := d.store.db.ExecContext(ctx, query, args...)
+	res, err := d.store.txOrDB(ctx).ExecContext(ctx, query, args...)
 	if err != nil {
 		return 0, fmt.Errorf("postgres: replay dead by endpoint: %w", err)
 	}
@@ -472,6 +491,7 @@ func (d *DeliveryStore) PruneDeliveries(ctx context.Context, deliveredBefore tim
 			FROM %s
 			WHERE status = 'delivered' AND delivered_at < $1
 			LIMIT $2
+			FOR UPDATE SKIP LOCKED
 		),
 		deleted_attempts AS (
 			DELETE FROM %s AS a
@@ -481,6 +501,8 @@ func (d *DeliveryStore) PruneDeliveries(ctx context.Context, deliveredBefore tim
 		DELETE FROM %s AS d
 		USING doomed
 		WHERE d.id = doomed.id
+		  AND d.status = 'delivered'
+		  AND d.delivered_at < $1
 	`, deliveriesTable, attemptsTable, deliveriesTable)
 
 	res, err := d.store.db.ExecContext(ctx, query, deliveredBefore.UTC(), limit)

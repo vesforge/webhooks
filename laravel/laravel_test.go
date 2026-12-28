@@ -1121,3 +1121,57 @@ type fakeTx struct {
 
 func (t fakeTx) Commit() error   { t.conn.inTx = false; return nil }
 func (t fakeTx) Rollback() error { t.conn.inTx = false; return nil }
+
+func TestPruneCommandHonorsZeroOlderThan(t *testing.T) {
+	store := core.NewMemoryStore()
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	if err := store.CreateEndpoint(context.Background(), core.Endpoint{
+		ID:           "ep-zero",
+		URL:          "https://example.com/wh",
+		Secret:       "whsec_dGVzdA==",
+		EventTypes:   []string{"order.paid"},
+		Status:       core.EndpointActive,
+		CircuitState: core.CircuitClosed,
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}); err != nil {
+		t.Fatalf("CreateEndpoint: %v", err)
+	}
+	deliveredAt := now.Add(-time.Second)
+	if err := store.InsertDeliveries(context.Background(), []core.Delivery{{
+		ID:          "del-recent",
+		EndpointID:  "ep-zero",
+		EventType:   "order.paid",
+		Status:      core.DeliveryDelivered,
+		CreatedAt:   deliveredAt,
+		AvailableAt: deliveredAt,
+		DeliveredAt: &deliveredAt,
+	}}); err != nil {
+		t.Fatalf("InsertDeliveries: %v", err)
+	}
+
+	cmd := &pruneCommand{storeOverride: store, clock: fixedClock{now: now}}
+	fs := flag.NewFlagSet("webhooks:prune", flag.ContinueOnError)
+	cmd.Flags(fs)
+	if err := fs.Parse([]string{"-older-than", "0s"}); err != nil {
+		t.Fatalf("fs.Parse: %v", err)
+	}
+	var out, errBuf bytes.Buffer
+	if err := cmd.Run(context.Background(), console.New(nil, &out, &errBuf)); err != nil {
+		t.Fatalf("cmd.Run: %v", err)
+	}
+	if _, err := store.GetDelivery(context.Background(), "del-recent"); !errors.Is(err, core.ErrDeliveryNotFound) {
+		t.Fatalf("expected recent delivered row pruned with -older-than 0s, got err=%v", err)
+	}
+
+	// Repeated Flags() calls must reset state and include default age in usage.
+	fs2 := flag.NewFlagSet("webhooks:prune", flag.ContinueOnError)
+	cmd.Flags(fs2)
+	f := fs2.Lookup("older-than")
+	if f == nil || !strings.Contains(f.Usage, defaultPruneAfter.String()) {
+		t.Fatalf("expected -older-than usage to include default %s, got %+v", defaultPruneAfter, f)
+	}
+	if cmd.olderThanSet || cmd.olderThan != defaultPruneAfter {
+		t.Fatalf("expected Flags() to reset olderThan state, got olderThan=%v set=%v", cmd.olderThan, cmd.olderThanSet)
+	}
+}

@@ -1027,6 +1027,158 @@ func TestDispatcher_GracefulShutdownDefersInFlightAndSemaphoreCancel(t *testing.
 	if n2 != 2 {
 		t.Fatalf("PollOnce2 dispatched count = %d, want 2 (not full batch of 4)", n2)
 	}
+	// All 4 deliveries (2 in-flight + 2 unstarted) must be deferred back to pending without burning attempts.
+	allPending := 0
+	for range 10 {
+		dels, err := store.ClaimBatch(ctx, "checker", 10, time.Second, clk.Now())
+		if err != nil {
+			t.Fatalf("ClaimBatch: %v", err)
+		}
+		for _, del := range dels {
+			if del.Attempts == 1 && del.LastError == "worker shutting down" {
+				allPending++
+			}
+		}
+		if len(dels) == 0 {
+			break
+		}
+	}
+	if allPending != 4 {
+		t.Fatalf("expected all 4 deliveries deferred to pending with 0 prior attempts, got %d", allPending)
+	}
+}
+
+func TestEnqueueHeaderValidationNilPayloadAndEndpointStringRedaction(t *testing.T) {
+	ctx := context.Background()
+	store := core.NewMemoryStore()
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	ep := core.Endpoint{
+		ID:             "ep-sec",
+		URL:            "https://example.com/hook",
+		Secret:         "super-secret",
+		PreviousSecret: "old-secret",
+		EventTypes:     []string{"order.paid"},
+		Status:         core.EndpointActive,
+		CircuitState:   core.CircuitClosed,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+	if strings.Contains(ep.String(), "super-secret") || strings.Contains(ep.String(), "old-secret") {
+		t.Fatalf("Endpoint.String leaked secrets: %s", ep.String())
+	}
+	if err := store.CreateEndpoint(ctx, ep); err != nil {
+		t.Fatalf("CreateEndpoint: %v", err)
+	}
+
+	// Reject RFC-illegal header name and CTL value.
+	if _, err := Enqueue(ctx, store, EnqueueRequest{
+		EndpointID: "ep-sec",
+		EventType:  "order.paid",
+		Headers:    map[string]string{"X-Bad/Name": "ok"},
+	}); err == nil {
+		t.Fatal("expected RFC-illegal header name rejected")
+	}
+	if _, err := Enqueue(ctx, store, EnqueueRequest{
+		EndpointID: "ep-sec",
+		EventType:  "order.paid",
+		Headers:    map[string]string{"X-Trace": "a\x00b"},
+	}); err == nil {
+		t.Fatal("expected CTL header value rejected")
+	}
+
+	// nil payload is normalized to non-nil empty byte slice.
+	ids, err := Enqueue(ctx, store, EnqueueRequest{
+		EndpointID: "ep-sec",
+		EventType:  "order.paid",
+		Payload:    nil,
+	})
+	if err != nil || len(ids) != 1 {
+		t.Fatalf("Enqueue nil payload: ids=%v err=%v", ids, err)
+	}
+	del, err := store.GetDelivery(ctx, ids[0])
+	if err != nil {
+		t.Fatalf("GetDelivery: %v", err)
+	}
+	if del.Payload == nil {
+		t.Fatal("expected normalized non-nil empty payload")
+	}
+}
+
+type countingSuccessStore struct {
+	*core.MemoryStore
+	successCalls atomic.Int32
+}
+
+func (s *countingSuccessStore) RecordEndpointSuccess(ctx context.Context, id string, now time.Time) error {
+	s.successCalls.Add(1)
+	return s.MemoryStore.RecordEndpointSuccess(ctx, id, now)
+}
+
+func TestHealthyDeliverySkipsHotRowSuccessUpdateAndExpiredProbeIgnored(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock(time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC))
+	store := &countingSuccessStore{MemoryStore: core.NewMemoryStore()}
+	_ = store.CreateEndpoint(ctx, core.Endpoint{
+		ID:           "ep-hot",
+		URL:          "https://example.com/hook",
+		Secret:       "whsec_dGVzdA==",
+		EventTypes:   []string{"order.paid"},
+		Status:       core.EndpointActive,
+		CircuitState: core.CircuitClosed,
+		CreatedAt:    clk.Now(),
+		UpdatedAt:    clk.Now(),
+	})
+	_, _ = Enqueue(ctx, store, EnqueueRequest{EndpointID: "ep-hot", EventType: "order.paid", Payload: []byte(`{}`)})
+
+	disp, err := NewDispatcher(store,
+		WithClock(clk),
+		WithWorkerID("w-hot"),
+		WithConcurrency(1),
+		WithHTTPClient(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		})}),
+	)
+	if err != nil {
+		t.Fatalf("NewDispatcher: %v", err)
+	}
+	if _, err := disp.PollOnce(ctx); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	if got := store.successCalls.Load(); got != 0 {
+		t.Fatalf("expected healthy steady-state 2xx delivery not to trigger RecordEndpointSuccess, got %d", got)
+	}
+
+	// Expired half-open probe must not reset circuit state.
+	openUntil := clk.Now().Add(-time.Second)
+	_ = store.UpdateEndpoint(ctx, core.Endpoint{
+		ID:                  "ep-hot",
+		URL:                 "https://example.com/hook",
+		Secret:              "whsec_dGVzdA==",
+		EventTypes:          []string{"order.paid"},
+		Status:              core.EndpointActive,
+		CircuitState:        core.CircuitOpen,
+		CircuitOpenUntil:    &openUntil,
+		ConsecutiveFailures: 3,
+		CreatedAt:           clk.Now(),
+		UpdatedAt:           clk.Now(),
+	})
+	_, _ = Enqueue(ctx, store, EnqueueRequest{EndpointID: "ep-hot", EventType: "order.paid", Payload: []byte(`{}`)})
+	dispSlow, _ := NewDispatcher(store,
+		WithClock(clk),
+		WithWorkerID("w-slow"),
+		WithConcurrency(1),
+		WithLeaseDuration(10*time.Second),
+		WithHTTPClient(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			clk.Advance(30 * time.Second) // exceed both delivery lease and probe lease
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		})}),
+	)
+	if _, err := dispSlow.PollOnce(ctx); err != nil {
+		t.Fatalf("PollOnce slow: %v", err)
+	}
+	if got := store.successCalls.Load(); got != 0 {
+		t.Fatalf("expected expired half-open probe not to call RecordEndpointSuccess, got %d", got)
+	}
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

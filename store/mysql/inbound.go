@@ -2,7 +2,9 @@ package mysql
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/vesforge/webhooks/core"
@@ -15,7 +17,7 @@ type InboundStore struct {
 	store *Store
 }
 
-// RecordIfAbsent inserts (source, eventID) using INSERT IGNORE first.
+// RecordIfAbsent inserts (source, eventID) using a plain INSERT so strict data errors surface.
 // When the row already exists and has expired, it deletes and re-inserts on the active
 // caller transaction (when present) or under bounded deadlock retry.
 func (i *InboundStore) RecordIfAbsent(ctx context.Context, source, eventID string, receivedAt, expiresAt time.Time) (bool, error) {
@@ -24,7 +26,7 @@ func (i *InboundStore) RecordIfAbsent(ctx context.Context, source, eventID strin
 	expUTC := expiresAt.UTC()
 
 	insertQuery := fmt.Sprintf(`
-		INSERT IGNORE INTO %s (source, event_id, received_at, expires_at)
+		INSERT INTO %s (source, event_id, received_at, expires_at)
 		VALUES (?, ?, ?, ?)
 	`, table)
 	deleteExpiredQuery := fmt.Sprintf(`
@@ -33,16 +35,12 @@ func (i *InboundStore) RecordIfAbsent(ctx context.Context, source, eventID strin
 	`, table)
 
 	recordOnce := func(exec core.DBTX) (bool, error) {
-		res, err := exec.ExecContext(ctx, insertQuery, source, eventID, nowUTC, expUTC)
-		if err != nil {
-			return false, fmt.Errorf("mysql: record inbound event: %w", err)
-		}
-		affected, err := res.RowsAffected()
-		if err != nil {
-			return false, fmt.Errorf("mysql: inbound rows affected: %w", err)
-		}
-		if affected > 0 {
+		_, err := exec.ExecContext(ctx, insertQuery, source, eventID, nowUTC, expUTC)
+		if err == nil {
 			return true, nil
+		}
+		if !isDuplicateKeyError(err) {
+			return false, fmt.Errorf("mysql: record inbound event: %w", err)
 		}
 
 		delRes, err := exec.ExecContext(ctx, deleteExpiredQuery, source, eventID, nowUTC)
@@ -57,15 +55,14 @@ func (i *InboundStore) RecordIfAbsent(ctx context.Context, source, eventID strin
 			return false, nil
 		}
 
-		reinsertRes, err := exec.ExecContext(ctx, insertQuery, source, eventID, nowUTC, expUTC)
-		if err != nil {
-			return false, fmt.Errorf("mysql: reinsert reclaimed inbound event: %w", err)
+		_, err = exec.ExecContext(ctx, insertQuery, source, eventID, nowUTC, expUTC)
+		if err == nil {
+			return true, nil
 		}
-		reinserted, err := reinsertRes.RowsAffected()
-		if err != nil {
-			return false, fmt.Errorf("mysql: reclaimed inbound rows affected: %w", err)
+		if isDuplicateKeyError(err) {
+			return false, nil
 		}
-		return reinserted > 0, nil
+		return false, fmt.Errorf("mysql: reinsert reclaimed inbound event: %w", err)
 	}
 
 	if tx := i.store.txOrNil(ctx); tx != nil {
@@ -101,15 +98,80 @@ func (i *InboundStore) PruneInbound(ctx context.Context, expiredBefore time.Time
 	if limit <= 0 {
 		limit = 1000
 	}
-	query := fmt.Sprintf(`
-		DELETE FROM %s
+	table := i.store.tableName("webhook_inbound_events")
+	cutoff := expiredBefore.UTC()
+	selectQuery := fmt.Sprintf(`
+		SELECT source, event_id
+		FROM %s
 		WHERE expires_at < ?
+		ORDER BY expires_at ASC, source ASC, event_id ASC
 		LIMIT ?
-	`, i.store.tableName("webhook_inbound_events"))
+		FOR UPDATE SKIP LOCKED
+	`, table)
 
-	res, err := i.store.db.ExecContext(ctx, query, expiredBefore.UTC(), limit)
-	if err != nil {
-		return 0, fmt.Errorf("mysql: prune inbound events: %w", err)
-	}
-	return res.RowsAffected()
+	var deleted int64
+	err := i.store.retryDeadlock(ctx, func() error {
+		tx, err := i.store.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+		if err != nil {
+			return fmt.Errorf("mysql: begin prune inbound tx: %w", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		rows, err := tx.QueryContext(ctx, selectQuery, cutoff, limit)
+		if err != nil {
+			return fmt.Errorf("mysql: select inbound rows to prune: %w", err)
+		}
+		type inboundKey struct {
+			source  string
+			eventID string
+		}
+		var keys []inboundKey
+		for rows.Next() {
+			var k inboundKey
+			if err := rows.Scan(&k.source, &k.eventID); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("mysql: scan inbound row to prune: %w", err)
+			}
+			keys = append(keys, k)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("mysql: iterate inbound rows to prune: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("mysql: close inbound prune rows: %w", err)
+		}
+		if len(keys) == 0 {
+			return tx.Commit()
+		}
+
+		placeholders := make([]string, len(keys))
+		args := make([]any, 0, len(keys)*2+1)
+		for idx, k := range keys {
+			placeholders[idx] = "(?, ?)"
+			args = append(args, k.source, k.eventID)
+		}
+		args = append(args, cutoff)
+
+		delQuery := fmt.Sprintf(`
+			DELETE FROM %s
+			WHERE (source, event_id) IN (%s)
+			  AND expires_at < ?
+		`, table, strings.Join(placeholders, ", "))
+
+		res, err := tx.ExecContext(ctx, delQuery, args...)
+		if err != nil {
+			return fmt.Errorf("mysql: prune inbound events: %w", err)
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("mysql: prune inbound rows affected: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("mysql: commit prune inbound tx: %w", err)
+		}
+		deleted = affected
+		return nil
+	})
+	return deleted, err
 }

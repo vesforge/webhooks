@@ -30,6 +30,16 @@ func (d *DeliveryStore) InsertDeliveries(ctx context.Context, deliveries []core.
 
 	table := d.store.tableName("webhook_deliveries")
 	exec := d.store.txOrDB(ctx)
+	var ownedTx *sql.Tx
+	if len(deliveries) > batchChunkSize && d.store.txOrNil(ctx) == nil {
+		var err error
+		ownedTx, err = d.store.db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("mysql: begin insert deliveries tx: %w", err)
+		}
+		defer func() { _ = ownedTx.Rollback() }()
+		exec = ownedTx
+	}
 	nowFallback := time.Now().UTC()
 
 	for start := 0; start < len(deliveries); start += batchChunkSize {
@@ -68,12 +78,16 @@ func (d *DeliveryStore) InsertDeliveries(ctx context.Context, deliveries []core.
 				return fmt.Errorf("mysql: marshal delivery headers: %w", err)
 			}
 
+			payload := del.Payload
+			if payload == nil {
+				payload = []byte{}
+			}
 			placeholders[i] = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 			args = append(args,
 				id,
 				del.EndpointID,
 				del.EventType,
-				del.Payload,
+				payload,
 				headersJSON,
 				string(status),
 				del.Attempts,
@@ -97,6 +111,11 @@ func (d *DeliveryStore) InsertDeliveries(ctx context.Context, deliveries []core.
 
 		if _, err := exec.ExecContext(ctx, query, args...); err != nil {
 			return fmt.Errorf("mysql: insert deliveries: %w", err)
+		}
+	}
+	if ownedTx != nil {
+		if err := ownedTx.Commit(); err != nil {
+			return fmt.Errorf("mysql: commit insert deliveries tx: %w", err)
 		}
 	}
 	return nil
@@ -405,7 +424,7 @@ func (d *DeliveryStore) Replay(ctx context.Context, deliveryID string, now time.
 		WHERE id = ? AND status = 'dead'
 	`, d.store.tableName("webhook_deliveries"))
 
-	res, err := d.store.db.ExecContext(ctx, query, now.UTC(), deliveryID)
+	res, err := d.store.txOrDB(ctx).ExecContext(ctx, query, now.UTC(), deliveryID)
 	if err != nil {
 		return fmt.Errorf("mysql: replay delivery: %w", err)
 	}
@@ -447,7 +466,7 @@ func (d *DeliveryStore) ReplayDeadByEndpoint(ctx context.Context, endpointID str
 		%s
 	`, d.store.tableName("webhook_deliveries"), strings.Join(clauses, " AND "), limitClause)
 
-	res, err := d.store.db.ExecContext(ctx, query, args...)
+	res, err := d.store.txOrDB(ctx).ExecContext(ctx, query, args...)
 	if err != nil {
 		return 0, fmt.Errorf("mysql: replay dead deliveries: %w", err)
 	}
@@ -464,81 +483,89 @@ func (d *DeliveryStore) PruneDeliveries(ctx context.Context, deliveredBefore tim
 	deliveriesTable := d.store.tableName("webhook_deliveries")
 	attemptsTable := d.store.tableName("webhook_delivery_attempts")
 
-	tx, err := d.store.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, fmt.Errorf("mysql: begin prune deliveries tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	selectQuery := fmt.Sprintf(`
-		SELECT id
-		FROM %s
-		WHERE status = 'delivered' AND delivered_at < ?
-		ORDER BY delivered_at ASC, id ASC
-		LIMIT ?
-	`, deliveriesTable)
-
-	rows, err := tx.QueryContext(ctx, selectQuery, deliveredBefore.UTC(), limit)
-	if err != nil {
-		return 0, fmt.Errorf("mysql: select deliveries to prune: %w", err)
-	}
-
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			_ = rows.Close()
-			return 0, fmt.Errorf("mysql: scan delivery id to prune: %w", err)
-		}
-		ids = append(ids, id)
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return 0, fmt.Errorf("mysql: iterate delivery ids to prune: %w", err)
-	}
-	if err := rows.Close(); err != nil {
-		return 0, fmt.Errorf("mysql: close prune id rows: %w", err)
-	}
-
-	if len(ids) == 0 {
-		if err := tx.Commit(); err != nil {
-			return 0, fmt.Errorf("mysql: commit empty prune tx: %w", err)
-		}
-		return 0, nil
-	}
-
 	var totalDeleted int64
-	for start := 0; start < len(ids); start += batchChunkSize {
-		end := min(start+batchChunkSize, len(ids))
-		chunk := ids[start:end]
-
-		placeholders := make([]string, len(chunk))
-		args := make([]any, len(chunk))
-		for i, id := range chunk {
-			placeholders[i] = "?"
-			args[i] = id
-		}
-		inClause := strings.Join(placeholders, ", ")
-
-		deleteAttemptsQuery := fmt.Sprintf(`DELETE FROM %s WHERE delivery_id IN (%s)`, attemptsTable, inClause)
-		if _, err := tx.ExecContext(ctx, deleteAttemptsQuery, args...); err != nil {
-			return 0, fmt.Errorf("mysql: prune delivery attempts: %w", err)
-		}
-
-		deleteDeliveriesQuery := fmt.Sprintf(`DELETE FROM %s WHERE id IN (%s)`, deliveriesTable, inClause)
-		res, err := tx.ExecContext(ctx, deleteDeliveriesQuery, args...)
+	err := d.store.retryDeadlock(ctx, func() error {
+		totalDeleted = 0
+		tx, err := d.store.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 		if err != nil {
-			return 0, fmt.Errorf("mysql: prune deliveries: %w", err)
+			return fmt.Errorf("mysql: begin prune deliveries tx: %w", err)
 		}
-		affected, err := res.RowsAffected()
-		if err != nil {
-			return 0, fmt.Errorf("mysql: prune deliveries rows affected: %w", err)
-		}
-		totalDeleted += affected
-	}
+		defer func() { _ = tx.Rollback() }()
 
-	if err := tx.Commit(); err != nil {
-		return 0, fmt.Errorf("mysql: commit prune deliveries tx: %w", err)
+		selectQuery := fmt.Sprintf(`
+			SELECT id
+			FROM %s
+			WHERE status = 'delivered' AND delivered_at < ?
+			ORDER BY delivered_at ASC, id ASC
+			LIMIT ?
+			FOR UPDATE SKIP LOCKED
+		`, deliveriesTable)
+
+		rows, err := tx.QueryContext(ctx, selectQuery, deliveredBefore.UTC(), limit)
+		if err != nil {
+			return fmt.Errorf("mysql: select deliveries to prune: %w", err)
+		}
+
+		var ids []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("mysql: scan delivery id to prune: %w", err)
+			}
+			ids = append(ids, id)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("mysql: iterate delivery ids to prune: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("mysql: close prune id rows: %w", err)
+		}
+
+		if len(ids) == 0 {
+			if err := tx.Commit(); err != nil {
+				return fmt.Errorf("mysql: commit empty prune tx: %w", err)
+			}
+			return nil
+		}
+
+		for start := 0; start < len(ids); start += batchChunkSize {
+			end := min(start+batchChunkSize, len(ids))
+			chunk := ids[start:end]
+
+			placeholders := make([]string, len(chunk))
+			args := make([]any, len(chunk))
+			for i, id := range chunk {
+				placeholders[i] = "?"
+				args[i] = id
+			}
+			inClause := strings.Join(placeholders, ", ")
+
+			deleteAttemptsQuery := fmt.Sprintf(`DELETE FROM %s WHERE delivery_id IN (%s)`, attemptsTable, inClause)
+			if _, err := tx.ExecContext(ctx, deleteAttemptsQuery, args...); err != nil {
+				return fmt.Errorf("mysql: prune delivery attempts: %w", err)
+			}
+
+			deleteDeliveriesQuery := fmt.Sprintf(`DELETE FROM %s WHERE id IN (%s)`, deliveriesTable, inClause)
+			res, err := tx.ExecContext(ctx, deleteDeliveriesQuery, args...)
+			if err != nil {
+				return fmt.Errorf("mysql: prune deliveries: %w", err)
+			}
+			affected, err := res.RowsAffected()
+			if err != nil {
+				return fmt.Errorf("mysql: prune deliveries rows affected: %w", err)
+			}
+			totalDeleted += affected
+		}
+
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("mysql: commit prune deliveries tx: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
 	}
 	return totalDeleted, nil
 }

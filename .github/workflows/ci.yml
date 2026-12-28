@@ -18,7 +18,6 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.23'
-          cache-dependency-path: integration/go.sum
           cache: false
 
       - name: Vet
@@ -28,9 +27,9 @@ jobs:
         run: go test -race -coverprofile=coverage.out -v ./...
 
       - name: Lint
-        uses: golangci/golangci-lint-action@v6
+        uses: golangci/golangci-lint-action@v7
         with:
-          version: v1.64
+          version: v2
 
       - name: Vulnerability Check
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
@@ -54,7 +53,7 @@ jobs:
         run: go vet ./...
 
       - name: Test
-        run: go test -race -v ./...
+        run: go test -race -count=1 -v ./...
 
       - name: Vulnerability Check
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
@@ -74,7 +73,7 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd="pg_isready -U postgres"
+          --health-cmd="pg_isready -h 127.0.0.1 -U postgres -d webhooks_test"
           --health-interval=5s
           --health-timeout=5s
           --health-retries=10
@@ -86,7 +85,7 @@ jobs:
         ports:
           - 3306:3306
         options: >-
-          --health-cmd="mysqladmin ping -h 127.0.0.1 -proot"
+          --health-cmd="MYSQL_PWD=root mysqladmin ping -h 127.0.0.1 -uroot --silent"
           --health-interval=5s
           --health-timeout=5s
           --health-retries=15
@@ -105,10 +104,14 @@ jobs:
         run: go vet ./...
 
       - name: Lint
-        uses: golangci/golangci-lint-action@v6
+        uses: golangci/golangci-lint-action@v7
         with:
-          version: v1.64
+          version: v2
           working-directory: integration
+          args: --config=../.golangci.yml
+
+      - name: Vulnerability Check
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
       - name: Integration Tests
         run: go test -race -v -count=1 ./...

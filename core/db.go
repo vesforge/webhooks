@@ -33,7 +33,8 @@ type TxExtractor func(ctx context.Context) DBTX
 
 type txContextKey struct{}
 
-func isNilDBTX(tx DBTX) bool {
+// IsNilDBTX reports whether tx is nil or holds a typed-nil value.
+func IsNilDBTX(tx DBTX) bool {
 	if tx == nil {
 		return true
 	}
@@ -49,7 +50,7 @@ func isNilDBTX(tx DBTX) bool {
 // WithTx attaches an active database transaction to ctx.
 // Passing nil or a typed-nil DBTX clears any transaction previously attached to ctx.
 func WithTx(ctx context.Context, tx DBTX) context.Context {
-	if isNilDBTX(tx) {
+	if IsNilDBTX(tx) {
 		return context.WithValue(ctx, txContextKey{}, nil)
 	}
 	return context.WithValue(ctx, txContextKey{}, tx)
@@ -61,7 +62,7 @@ func TxFromContext(ctx context.Context) (DBTX, bool) {
 		return nil, false
 	}
 	tx, ok := ctx.Value(txContextKey{}).(DBTX)
-	if !ok || isNilDBTX(tx) {
+	if !ok || IsNilDBTX(tx) {
 		return nil, false
 	}
 	return tx, true

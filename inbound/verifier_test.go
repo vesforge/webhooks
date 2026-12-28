@@ -544,6 +544,16 @@ func TestMemoryAndStoreDeduplicatorTTLExpiryAndConcurrency(t *testing.T) {
 	}
 }
 
+func TestHMACRejectsTimestampHeaderWithoutSignedTemplate(t *testing.T) {
+	_, err := inbound.NewHMAC(inbound.HMACConfig{
+		HeaderName:      "X-Sig",
+		TimestampHeader: "X-Ts",
+	}, []string{"secret"})
+	if !errors.Is(err, inbound.ErrInvalidHMACConfig) {
+		t.Fatalf("expected ErrInvalidHMACConfig when TimestampHeader set without SignedTemplate, got %v", err)
+	}
+}
+
 type funcClock func() time.Time
 
 func (f funcClock) Now() time.Time { return f() }

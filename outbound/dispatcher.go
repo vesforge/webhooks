@@ -283,6 +283,11 @@ func Enqueue(ctx context.Context, store core.Store, req EnqueueRequest, opts ...
 	if req.EventType == "" {
 		return nil, core.ErrEmptyEventType
 	}
+	for k, v := range req.Headers {
+		if err := validateHeaderPair(k, v); err != nil {
+			return nil, err
+		}
+	}
 
 	cfg := enqueueConfig{
 		clock:              core.RealClock{},
@@ -329,13 +334,17 @@ func Enqueue(ctx context.Context, store core.Store, req EnqueueRequest, opts ...
 
 	deliveries := make([]core.Delivery, 0, len(endpoints))
 	ids := make([]string, 0, len(endpoints))
+	payload := slices.Clone(req.Payload)
+	if payload == nil {
+		payload = []byte{}
+	}
 	for _, ep := range endpoints {
 		id := core.GenerateID(now)
 		deliveries = append(deliveries, core.Delivery{
 			ID:          id,
 			EndpointID:  ep.ID,
 			EventType:   req.EventType,
-			Payload:     slices.Clone(req.Payload),
+			Payload:     slices.Clone(payload),
 			Headers:     maps.Clone(req.Headers),
 			Status:      core.DeliveryPending,
 			Attempts:    0,
@@ -350,6 +359,36 @@ func Enqueue(ctx context.Context, store core.Store, req EnqueueRequest, opts ...
 		return nil, err
 	}
 	return ids, nil
+}
+
+func validateHeaderPair(key, val string) error {
+	if key == "" {
+		return errors.New("outbound: header name must not be empty")
+	}
+	for i := 0; i < len(key); i++ {
+		if !isHeaderTokenChar(key[i]) {
+			return fmt.Errorf("outbound: invalid header name %q", key)
+		}
+	}
+	for i := 0; i < len(val); i++ {
+		c := val[i]
+		if (c < 0x20 && c != '\t') || c == 0x7f {
+			return fmt.Errorf("outbound: header %q value contains disallowed control character", key)
+		}
+	}
+	return nil
+}
+
+// isHeaderTokenChar checks RFC 9110 tchar.
+func isHeaderTokenChar(c byte) bool {
+	if (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
+		return true
+	}
+	switch c {
+	case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+		return true
+	}
+	return false
 }
 
 // PruneResult summarizes records deleted by Dispatcher.Prune.
@@ -468,6 +507,9 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
+		if err != nil {
+			d.reportError(err)
+		}
 		if err == nil && processed >= d.batchSize {
 			continue
 		}
@@ -499,8 +541,9 @@ func (d *Dispatcher) PollOnce(ctx context.Context) (int, error) {
 	}
 	if workers == 1 || len(batch) == 1 {
 		dispatched := 0
-		for _, delivery := range batch {
+		for i, delivery := range batch {
 			if ctx.Err() != nil {
+				d.deferUnstarted(ctx, batch[i:])
 				break
 			}
 			dispatched++
@@ -512,11 +555,17 @@ func (d *Dispatcher) PollOnce(ctx context.Context) (int, error) {
 	sem := make(chan struct{}, min(workers, len(batch)))
 	var wg sync.WaitGroup
 	dispatched := 0
-loop:
-	for _, delivery := range batch {
+	for i, delivery := range batch {
+		if ctx.Err() != nil {
+			d.deferUnstarted(ctx, batch[i:])
+			wg.Wait()
+			return dispatched, nil
+		}
 		select {
 		case <-ctx.Done():
-			break loop
+			d.deferUnstarted(ctx, batch[i:])
+			wg.Wait()
+			return dispatched, nil
 		case sem <- struct{}{}:
 		}
 		dispatched++
@@ -529,6 +578,18 @@ loop:
 	}
 	wg.Wait()
 	return dispatched, nil
+}
+
+func (d *Dispatcher) deferUnstarted(ctx context.Context, deliveries []core.Delivery) {
+	if len(deliveries) == 0 {
+		return
+	}
+	writeCtx, cancel := d.writeContext(ctx)
+	defer cancel()
+	now := d.clock.Now().UTC()
+	for _, del := range deliveries {
+		d.reportError(d.store.RescheduleDeferred(writeCtx, del.ID, d.workerID, "worker shutting down", now))
+	}
 }
 
 // Replay resets a single dead delivery back to pending.
@@ -600,6 +661,9 @@ func (d *Dispatcher) circuitDeferJitter() time.Duration {
 
 func (d *Dispatcher) processDelivery(ctx context.Context, delivery core.Delivery) {
 	if ctx.Err() != nil {
+		writeCtx, cancel := d.writeContext(ctx)
+		defer cancel()
+		d.reportError(d.store.RescheduleDeferred(writeCtx, delivery.ID, d.workerID, "worker shutting down", d.clock.Now().UTC()))
 		return
 	}
 	now := d.clock.Now().UTC()
@@ -630,6 +694,7 @@ func (d *Dispatcher) processDelivery(ctx context.Context, delivery core.Delivery
 	}
 
 	isHalfOpenProbe := false
+	var probeLeaseUntil time.Time
 	switch ep.CircuitState {
 	case core.CircuitOpen:
 		if ep.CircuitOpenUntil != nil && ep.CircuitOpenUntil.After(now) {
@@ -647,6 +712,7 @@ func (d *Dispatcher) processDelivery(ctx context.Context, delivery core.Delivery
 			return
 		}
 		isHalfOpenProbe = true
+		probeLeaseUntil = now.Add(d.leaseDuration)
 	case core.CircuitHalfOpen:
 		if ep.CircuitOpenUntil != nil && ep.CircuitOpenUntil.After(now) {
 			writeCtx, cancel := d.writeContext(ctx)
@@ -663,9 +729,13 @@ func (d *Dispatcher) processDelivery(ctx context.Context, delivery core.Delivery
 			return
 		}
 		isHalfOpenProbe = true
+		probeLeaseUntil = now.Add(d.leaseDuration)
 	}
 
 	if ctx.Err() != nil {
+		writeCtx, cancel := d.writeContext(ctx)
+		defer cancel()
+		d.reportError(d.store.RescheduleDeferred(writeCtx, delivery.ID, d.workerID, "worker shutting down", d.clock.Now().UTC()))
 		return
 	}
 	if delivery.LockedUntil != nil && !delivery.LockedUntil.After(d.clock.Now().UTC()) {
@@ -679,6 +749,10 @@ func (d *Dispatcher) processDelivery(ctx context.Context, delivery core.Delivery
 
 	if !succeeded && ctx.Err() != nil {
 		d.reportError(d.store.RescheduleDeferred(writeCtx, delivery.ID, d.workerID, "worker shutting down", d.clock.Now().UTC()))
+		return
+	}
+	leaseExpired := delivery.LockedUntil != nil && !delivery.LockedUntil.After(d.clock.Now().UTC())
+	if leaseExpired && !succeeded {
 		return
 	}
 
@@ -703,7 +777,9 @@ func (d *Dispatcher) processDelivery(ctx context.Context, delivery core.Delivery
 	if succeeded {
 		doneAt := d.clock.Now().UTC()
 		d.reportError(d.store.MarkDelivered(writeCtx, delivery.ID, d.workerID, doneAt))
-		if ep.ConsecutiveFailures > 0 || ep.CircuitState != core.CircuitClosed || isHalfOpenProbe {
+		needsReset := ep.ConsecutiveFailures > 0 || ep.CircuitState != core.CircuitClosed
+		validProbe := isHalfOpenProbe && doneAt.Before(probeLeaseUntil)
+		if !leaseExpired && (needsReset || validProbe) {
 			d.reportError(d.store.RecordEndpointSuccess(writeCtx, ep.ID, doneAt))
 		}
 		return

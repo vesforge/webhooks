@@ -201,7 +201,20 @@ func TestSafeClient_BlocksLoopbackRedirectsAndTimeouts(t *testing.T) {
 		t.Fatalf("expected MaxIdleConnsPerHost=16, got %d", tr.MaxIdleConnsPerHost)
 	}
 
-	// Default client blocks loopback.
+	// Default client blocks loopback AND plain http://.
+	noHTTPClient := SafeClient()
+	if _, err := noHTTPClient.Get("http://93.184.216.34/hook"); !errors.Is(err, ErrInvalidTargetURL) {
+		t.Fatalf("default SafeClient allowed http://, err = %v, want ErrInvalidTargetURL", err)
+	}
+	if err := ValidateTargetURL(" https://93.184.216.34/hook"); !errors.Is(err, ErrInvalidTargetURL) {
+		t.Fatalf("expected leading whitespace rejected, got %v", err)
+	}
+	for _, nonCanon := range []string{"http://2130706433/", "http://0x7f000001/", "http://0177.0.0.1/", "http://127.1/"} {
+		if err := ValidateTargetURL(nonCanon, WithAllowHTTP(true)); !errors.Is(err, ErrInvalidTargetURL) {
+			t.Fatalf("expected non-canonical IPv4 %q rejected, got %v", nonCanon, err)
+		}
+	}
+
 	defaultClient := SafeClient(WithAllowHTTP(true))
 	_, err := defaultClient.Get(srv.URL + "/ok")
 	if !errors.Is(err, ErrSSRFBlocked) {
@@ -257,5 +270,12 @@ func TestSafeClient_BlocksLoopbackRedirectsAndTimeouts(t *testing.T) {
 	_, err = testClient.Get(srv.URL + "/slow")
 	if err == nil {
 		t.Fatalf("expected timeout error on /slow, got nil")
+	}
+
+	// Reject dot-only and multiple-trailing-dot hosts.
+	for _, bad := range []string{"https://./hook", "https://.../hook", "https://example.com../hook"} {
+		if err := ValidateTargetURL(bad); !errors.Is(err, ErrInvalidTargetURL) {
+			t.Fatalf("ValidateTargetURL(%q) = %v, want ErrInvalidTargetURL", bad, err)
+		}
 	}
 }

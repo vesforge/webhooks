@@ -276,7 +276,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 
 func (s *Store) txOrDB(ctx context.Context) core.DBTX {
 	if s.txExtractor != nil {
-		if tx := s.txExtractor(ctx); tx != nil {
+		if tx := s.txExtractor(ctx); !core.IsNilDBTX(tx) {
 			return tx
 		}
 	}

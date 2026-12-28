@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -226,9 +227,17 @@ func ValidateTargetURL(rawURL string, opts ...SSRFOption) error {
 		}
 	}
 
-	trimmed := strings.TrimSpace(rawURL)
+	trimmed := rawURL
 	if trimmed == "" {
 		return fmt.Errorf("%w: empty url", ErrInvalidTargetURL)
+	}
+	if strings.TrimSpace(trimmed) != trimmed {
+		return fmt.Errorf("%w: url must not contain leading or trailing whitespace", ErrInvalidTargetURL)
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] < 0x20 || trimmed[i] == 0x7f {
+			return fmt.Errorf("%w: url contains control character", ErrInvalidTargetURL)
+		}
 	}
 
 	u, err := url.Parse(trimmed)
@@ -262,11 +271,20 @@ func ValidateTargetURL(rawURL string, opts ...SSRFOption) error {
 		}
 	}
 
-	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	rawHost := strings.ToLower(u.Hostname())
+	if strings.HasSuffix(rawHost, "..") {
+		return fmt.Errorf("%w: invalid host %q", ErrInvalidTargetURL, rawHost)
+	}
+	host := strings.TrimSuffix(rawHost, ".")
+	if host == "" {
+		return fmt.Errorf("%w: host is required", ErrInvalidTargetURL)
+	}
 	if ip, err := netip.ParseAddr(host); err == nil {
 		if err := validateIP(ip, policy.allowLoopback, policy.extraBlocked); err != nil {
 			return err
 		}
+	} else if isNonCanonicalIPv4(host) {
+		return fmt.Errorf("%w: non-canonical IPv4 host %q", ErrInvalidTargetURL, host)
 	} else if !policy.allowLoopback && (host == "localhost" || strings.HasSuffix(host, ".localhost")) {
 		return fmt.Errorf("%w: blocked host %q", ErrSSRFBlocked, host)
 	} else if host == "metadata.google.internal" || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
@@ -274,6 +292,39 @@ func ValidateTargetURL(rawURL string, opts ...SSRFOption) error {
 	}
 
 	return nil
+}
+
+func isNonCanonicalIPv4(host string) bool {
+	if host == "" || strings.Contains(host, ":") {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	if len(labels) == 0 || len(labels) > 4 {
+		return false
+	}
+	for _, label := range labels {
+		if label == "" {
+			return false
+		}
+		if strings.HasPrefix(label, "0x") {
+			if len(label) == 2 {
+				return false
+			}
+			for i := 2; i < len(label); i++ {
+				c := label[i]
+				if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+					return false
+				}
+			}
+			continue
+		}
+		for i := 0; i < len(label); i++ {
+			if label[i] < '0' || label[i] > '9' {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // ValidateIP checks whether ip is permitted by the outbound SSRF policy.
@@ -294,7 +345,13 @@ func validateIP(ip netip.Addr, allowLoopback bool, extraBlocked []netip.Prefix) 
 	ip = ip.Unmap()
 
 	for _, prefix := range extraBlocked {
-		if prefix.IsValid() && prefix.Contains(ip) {
+		if !prefix.IsValid() {
+			continue
+		}
+		if prefix.Addr().Is4In6() && prefix.Bits() >= 96 {
+			prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
+		}
+		if prefix.Contains(ip) {
 			return fmt.Errorf("%w: %s matches custom blocked prefix %s", ErrSSRFBlocked, ip, prefix)
 		}
 	}
@@ -350,6 +407,8 @@ func safeDialerControl(allowLoopback bool, extraBlocked []netip.Prefix) func(net
 
 // SafeTransport constructs an *http.Transport with SSRF dial-time IP validation,
 // disabled proxy resolution, TLS 1.2 minimum, and bounded dial/TLS/header timeouts.
+// Note: URL scheme and host checks (such as WithAllowHTTP) are enforced by
+// SafeClient's RoundTripper wrapper, not by *http.Transport directly.
 func SafeTransport(opts ...ClientOption) *http.Transport {
 	cfg := defaultClientConfig()
 	for _, opt := range opts {
@@ -378,8 +437,37 @@ func SafeTransport(opts ...ClientOption) *http.Transport {
 	}
 }
 
-// SafeClient constructs an *http.Client using SafeTransport and disabled
-// HTTP redirect following (CheckRedirect returns http.ErrUseLastResponse).
+type safeRoundTripper struct {
+	base   *http.Transport
+	policy ssrfPolicy
+}
+
+func (rt *safeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req == nil || req.URL == nil {
+		return nil, fmt.Errorf("%w: empty url", ErrInvalidTargetURL)
+	}
+	var opts []SSRFOption
+	if rt.policy.allowHTTP {
+		opts = append(opts, WithAllowHTTP(true))
+	}
+	if rt.policy.allowLoopback {
+		opts = append(opts, WithAllowLoopbackForTesting(true))
+	}
+	if len(rt.policy.extraBlocked) > 0 {
+		opts = append(opts, WithBlockedCIDRs(rt.policy.extraBlocked...))
+	}
+	if err := ValidateTargetURL(req.URL.String(), opts...); err != nil {
+		return nil, err
+	}
+	return rt.base.RoundTrip(req)
+}
+
+func (rt *safeRoundTripper) CloseIdleConnections() {
+	rt.base.CloseIdleConnections()
+}
+
+// SafeClient constructs an *http.Client using SafeTransport, target URL SSRF
+// validation (including WithAllowHTTP enforcement), and disabled redirect following.
 func SafeClient(opts ...ClientOption) *http.Client {
 	cfg := defaultClientConfig()
 	for _, opt := range opts {
@@ -389,8 +477,15 @@ func SafeClient(opts ...ClientOption) *http.Client {
 	}
 
 	return &http.Client{
-		Transport: SafeTransport(opts...),
-		Timeout:   cfg.requestTimeout,
+		Transport: &safeRoundTripper{
+			base: SafeTransport(opts...),
+			policy: ssrfPolicy{
+				allowHTTP:     cfg.allowHTTP,
+				allowLoopback: cfg.allowLoopback,
+				extraBlocked:  slices.Clone(cfg.extraBlocked),
+			},
+		},
+		Timeout: cfg.requestTimeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},

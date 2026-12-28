@@ -15,7 +15,7 @@ CREATE TABLE IF NOT EXISTS webhook_endpoints (
     created_at                 DATETIME(6) NOT NULL,
     updated_at                 DATETIME(6) NOT NULL,
     INDEX idx_webhook_endpoints_status (status)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE IF NOT EXISTS webhook_deliveries (
     id           VARCHAR(64) NOT NULL PRIMARY KEY,
@@ -37,7 +37,7 @@ CREATE TABLE IF NOT EXISTS webhook_deliveries (
     INDEX idx_webhook_deliveries_delivered (status, delivered_at),
     INDEX idx_webhook_deliveries_endpoint (endpoint_id, status, created_at, id),
     INDEX idx_webhook_deliveries_status_created (status, created_at, id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE IF NOT EXISTS webhook_delivery_attempts (
     id             VARCHAR(64) NOT NULL PRIMARY KEY,
@@ -50,7 +50,7 @@ CREATE TABLE IF NOT EXISTS webhook_delivery_attempts (
     duration_ms    BIGINT NOT NULL DEFAULT 0,
     created_at     DATETIME(6) NOT NULL,
     INDEX idx_webhook_delivery_attempts_delivery (delivery_id, created_at, attempt_number, id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE IF NOT EXISTS webhook_inbound_events (
     source      VARCHAR(128) NOT NULL,
@@ -59,4 +59,4 @@ CREATE TABLE IF NOT EXISTS webhook_inbound_events (
     expires_at  DATETIME(6) NOT NULL,
     PRIMARY KEY (source, event_id),
     INDEX idx_webhook_inbound_events_expires (expires_at)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;

@@ -59,14 +59,14 @@ func (e *EndpointStore) CreateEndpoint(ctx context.Context, ep core.Endpoint) er
 	}
 
 	query := fmt.Sprintf(`
-		INSERT IGNORE INTO %s (
+		INSERT INTO %s (
 			id, url, secret, previous_secret, previous_secret_expires_at,
 			event_types, status, consecutive_failures, circuit_state, circuit_open_until,
 			disabled_at, disabled_reason, metadata, created_at, updated_at
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, e.store.tableName("webhook_endpoints"))
 
-	res, err := e.store.txOrDB(ctx).ExecContext(ctx, query,
+	_, err = e.store.txOrDB(ctx).ExecContext(ctx, query,
 		ep.ID,
 		ep.URL,
 		ep.Secret,
@@ -84,14 +84,10 @@ func (e *EndpointStore) CreateEndpoint(ctx context.Context, ep core.Endpoint) er
 		updatedAt,
 	)
 	if err != nil {
+		if isDuplicateKeyError(err) {
+			return core.ErrEndpointAlreadyExists
+		}
 		return fmt.Errorf("mysql: create endpoint: %w", err)
-	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("mysql: create endpoint rows affected: %w", err)
-	}
-	if affected == 0 {
-		return core.ErrEndpointAlreadyExists
 	}
 	return nil
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"reflect"
 	"strings"
 	"time"
 
@@ -261,7 +262,9 @@ func (s *Store) PruneInbound(ctx context.Context, expiredBefore time.Time, limit
 
 func (s *Store) txOrNil(ctx context.Context) core.DBTX {
 	if s.txExtractor != nil {
-		return s.txExtractor(ctx)
+		if tx := s.txExtractor(ctx); !core.IsNilDBTX(tx) {
+			return tx
+		}
 	}
 	return nil
 }
@@ -451,9 +454,70 @@ func (s *Store) retryDeadlock(ctx context.Context, fn func() error) error {
 	return core.ErrDeadlockRetryExhausted
 }
 
+func mysqlErrorNumber(err error) (uint16, bool) {
+	if err == nil {
+		return 0, false
+	}
+	if num, ok := extractMySQLErrorNumber(err); ok {
+		return num, true
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, sub := range multi.Unwrap() {
+			if num, ok := mysqlErrorNumber(sub); ok {
+				return num, true
+			}
+		}
+		return 0, false
+	}
+	return mysqlErrorNumber(errors.Unwrap(err))
+}
+
+func extractMySQLErrorNumber(err error) (uint16, bool) {
+	rv := reflect.ValueOf(err)
+	if rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return 0, false
+		}
+		rv = rv.Elem()
+	}
+	if rv.Kind() != reflect.Struct {
+		return 0, false
+	}
+	f := rv.FieldByName("Number")
+	if !f.IsValid() {
+		return 0, false
+	}
+	switch f.Kind() {
+	case reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uint:
+		if v := f.Uint(); v <= 65535 {
+			return uint16(v), true
+		}
+	case reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64, reflect.Int:
+		if v := f.Int(); v >= 0 && v <= 65535 {
+			return uint16(v), true
+		}
+	}
+	return 0, false
+}
+
+func isDuplicateKeyError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if num, ok := mysqlErrorNumber(err); ok {
+		return num == 1062
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "Error 1062") ||
+		strings.Contains(msg, "Duplicate entry")
+}
+
 func isDeadlockError(err error) bool {
 	if err == nil {
 		return false
+	}
+	if num, ok := mysqlErrorNumber(err); ok {
+		return num == 1213
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "Error 1213") || strings.Contains(msg, "SQLSTATE 40001") || strings.Contains(msg, "Deadlock")

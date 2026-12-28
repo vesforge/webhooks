@@ -774,4 +774,41 @@ func runWebhooksIntegrationSuite(
 			t.Fatalf("expected retained evt_new to remain deduplicated, got ok=%v err=%v", dupNew, err)
 		}
 	})
+
+	t.Run("InsertDeliveriesWithNilPayload", func(t *testing.T) {
+		reset(t)
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		if err := store.CreateEndpoint(ctx, core.Endpoint{
+			ID:           "ep-nil-payload",
+			URL:          "https://example.com/hook",
+			Secret:       secret,
+			EventTypes:   []string{"ping"},
+			Status:       core.EndpointActive,
+			CircuitState: core.CircuitClosed,
+			CreatedAt:    now,
+			UpdatedAt:    now,
+		}); err != nil {
+			t.Fatalf("CreateEndpoint: %v", err)
+		}
+		if err := store.InsertDeliveries(ctx, []core.Delivery{{
+			ID:          "del-nil-payload",
+			EndpointID:  "ep-nil-payload",
+			EventType:   "ping",
+			Payload:     nil,
+			Status:      core.DeliveryPending,
+			MaxAttempts: 3,
+			AvailableAt: now,
+			CreatedAt:   now,
+		}}); err != nil {
+			t.Fatalf("InsertDeliveries with nil Payload failed: %v", err)
+		}
+		ids, err := outbound.Enqueue(ctx, store, outbound.EnqueueRequest{
+			EndpointID: "ep-nil-payload",
+			EventType:  "ping",
+			Payload:    nil,
+		})
+		if err != nil || len(ids) != 1 {
+			t.Fatalf("Enqueue with nil Payload failed: ids=%v err=%v", ids, err)
+		}
+	})
 }

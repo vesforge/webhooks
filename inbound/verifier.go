@@ -283,6 +283,9 @@ func NewHMAC(cfg HMACConfig, secrets []string, opts ...Option) (*Verifier, error
 // Verify verifies headers and body, enforces replay tolerance, extracts the event ID,
 // and records deduplication markers only after cryptographic verification succeeds.
 func (v *Verifier) Verify(ctx context.Context, headers http.Header, body []byte) (VerifiedEvent, error) {
+	if v == nil {
+		return VerifiedEvent{}, ErrUnsupportedScheme
+	}
 	now := v.clock.Now().UTC()
 
 	var (
@@ -682,6 +685,9 @@ func normalizeAndValidateHMACConfig(cfg HMACConfig) (HMACConfig, error) {
 	}
 
 	if cfg.SignedTemplate != "" && cfg.SignedTemplate != "timestamp.body" {
+		return HMACConfig{}, ErrInvalidHMACConfig
+	}
+	if strings.TrimSpace(cfg.TimestampHeader) != "" && cfg.SignedTemplate == "" {
 		return HMACConfig{}, ErrInvalidHMACConfig
 	}
 	if cfg.SignedTemplate == "timestamp.body" && strings.TrimSpace(cfg.TimestampHeader) == "" {

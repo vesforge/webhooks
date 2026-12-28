@@ -2,6 +2,8 @@ package webhooks
 
 import (
 	"context"
+	"log/slog"
+	"net/netip"
 	"time"
 
 	laravel "go.laravel.com"
@@ -65,6 +67,24 @@ type Config struct {
 	// AllowLoopbackForTesting permits loopback delivery targets (testing/dev only).
 	AllowLoopbackForTesting bool
 
+	// Concurrency sets the maximum number of concurrent outbound webhook deliveries.
+	Concurrency int
+
+	// JitterFraction sets the symmetric retry backoff jitter fraction in [0, 0.5].
+	JitterFraction *float64
+
+	// DefaultMaxAttempts sets the default max attempts for deliveries without an explicit value.
+	DefaultMaxAttempts int
+
+	// BlockedCIDRs specifies additional CIDR prefixes blocked by outbound SSRF checks.
+	BlockedCIDRs []netip.Prefix
+
+	// ErrorHandler optionally receives dispatcher store/processing errors.
+	ErrorHandler func(error)
+
+	// Logger optionally logs dispatcher errors when ErrorHandler is nil.
+	Logger *slog.Logger
+
 	// PruneAfter sets the retention age used by webhooks:prune (default: 7 days).
 	PruneAfter time.Duration
 }
@@ -118,5 +138,9 @@ func (p *Package) Enqueue(ctx context.Context, req outbound.EnqueueRequest) ([]s
 	if err != nil {
 		return nil, err
 	}
-	return outbound.Enqueue(ctx, st, req)
+	var opts []outbound.EnqueueOption
+	if p.cfg.DefaultMaxAttempts > 0 {
+		opts = append(opts, outbound.WithDefaultMaxAttempts(p.cfg.DefaultMaxAttempts))
+	}
+	return outbound.Enqueue(ctx, st, req, opts...)
 }
