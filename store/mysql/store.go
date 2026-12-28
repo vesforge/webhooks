@@ -454,22 +454,25 @@ func (s *Store) retryDeadlock(ctx context.Context, fn func() error) error {
 	return core.ErrDeadlockRetryExhausted
 }
 
-func mysqlErrorNumber(err error) (uint16, bool) {
+func hasMySQLErrorNumber(err error, target uint16) (matched bool, decided bool) {
 	if err == nil {
-		return 0, false
+		return false, false
 	}
 	if num, ok := extractMySQLErrorNumber(err); ok {
-		return num, true
+		return num == target, true
 	}
 	if multi, ok := err.(interface{ Unwrap() []error }); ok {
 		for _, sub := range multi.Unwrap() {
-			if num, ok := mysqlErrorNumber(sub); ok {
-				return num, true
+			if m, d := hasMySQLErrorNumber(sub, target); d {
+				if m {
+					return true, true
+				}
+				decided = true
 			}
 		}
-		return 0, false
+		return false, decided
 	}
-	return mysqlErrorNumber(errors.Unwrap(err))
+	return hasMySQLErrorNumber(errors.Unwrap(err), target)
 }
 
 func extractMySQLErrorNumber(err error) (uint16, bool) {
@@ -489,11 +492,11 @@ func extractMySQLErrorNumber(err error) (uint16, bool) {
 	}
 	switch f.Kind() {
 	case reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uint:
-		if v := f.Uint(); v <= 65535 {
+		if v := f.Uint(); v > 0 && v <= 65535 {
 			return uint16(v), true
 		}
 	case reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64, reflect.Int:
-		if v := f.Int(); v >= 0 && v <= 65535 {
+		if v := f.Int(); v > 0 && v <= 65535 {
 			return uint16(v), true
 		}
 	}
@@ -504,8 +507,8 @@ func isDuplicateKeyError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if num, ok := mysqlErrorNumber(err); ok {
-		return num == 1062
+	if matched, decided := hasMySQLErrorNumber(err, 1062); decided {
+		return matched
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "Error 1062") ||
@@ -516,8 +519,8 @@ func isDeadlockError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if num, ok := mysqlErrorNumber(err); ok {
-		return num == 1213
+	if matched, decided := hasMySQLErrorNumber(err, 1213); decided {
+		return matched
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "Error 1213") || strings.Contains(msg, "SQLSTATE 40001") || strings.Contains(msg, "Deadlock")

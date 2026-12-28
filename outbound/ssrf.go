@@ -444,6 +444,9 @@ type safeRoundTripper struct {
 
 func (rt *safeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req == nil || req.URL == nil {
+		if req != nil && req.Body != nil {
+			_ = req.Body.Close()
+		}
 		return nil, fmt.Errorf("%w: empty url", ErrInvalidTargetURL)
 	}
 	var opts []SSRFOption
@@ -457,6 +460,9 @@ func (rt *safeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 		opts = append(opts, WithBlockedCIDRs(rt.policy.extraBlocked...))
 	}
 	if err := ValidateTargetURL(req.URL.String(), opts...); err != nil {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
 		return nil, err
 	}
 	return rt.base.RoundTrip(req)

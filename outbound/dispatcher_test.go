@@ -1179,6 +1179,78 @@ func TestHealthyDeliverySkipsHotRowSuccessUpdateAndExpiredProbeIgnored(t *testin
 	if got := store.successCalls.Load(); got != 0 {
 		t.Fatalf("expected expired half-open probe not to call RecordEndpointSuccess, got %d", got)
 	}
+
+	// Probe lease expired while delivery lease is STILL valid must NOT call RecordEndpointSuccess.
+	openUntil2 := clk.Now().Add(-time.Second)
+	_ = store.UpdateEndpoint(ctx, core.Endpoint{
+		ID:                  "ep-hot",
+		URL:                 "https://example.com/hook",
+		Secret:              "whsec_dGVzdA==",
+		EventTypes:          []string{"order.paid"},
+		Status:              core.EndpointActive,
+		CircuitState:        core.CircuitOpen,
+		CircuitOpenUntil:    &openUntil2,
+		ConsecutiveFailures: 3,
+		CreatedAt:           clk.Now(),
+		UpdatedAt:           clk.Now(),
+	})
+	_, _ = Enqueue(ctx, store, EnqueueRequest{EndpointID: "ep-hot", EventType: "order.paid", Payload: []byte(`{}`)})
+	dispLongLease, _ := NewDispatcher(store,
+		WithClock(clk),
+		WithWorkerID("w-long"),
+		WithConcurrency(1),
+		WithLeaseDuration(2*time.Minute),
+		WithHTTPClient(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			clk.Advance(45 * time.Second) // exceeds 30s probe lease, within 2m delivery lease
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		})}),
+	)
+	if _, err := dispLongLease.PollOnce(ctx); err != nil {
+		t.Fatalf("PollOnce long lease: %v", err)
+	}
+	if got := store.successCalls.Load(); got != 0 {
+		t.Fatalf("expected expired probe lease (even with active delivery lease) not to call RecordEndpointSuccess, got %d", got)
+	}
+
+	// MarkDelivered error must NOT call RecordEndpointSuccess.
+	failMarkStore := &markDeliveredErrStore{countingSuccessStore: store, err: errors.New("mark failed")}
+	openUntil3 := clk.Now().Add(-time.Second)
+	_ = store.UpdateEndpoint(ctx, core.Endpoint{
+		ID:                  "ep-hot",
+		URL:                 "https://example.com/hook",
+		Secret:              "whsec_dGVzdA==",
+		EventTypes:          []string{"order.paid"},
+		Status:              core.EndpointActive,
+		CircuitState:        core.CircuitOpen,
+		CircuitOpenUntil:    &openUntil3,
+		ConsecutiveFailures: 3,
+		CreatedAt:           clk.Now(),
+		UpdatedAt:           clk.Now(),
+	})
+	_, _ = Enqueue(ctx, store, EnqueueRequest{EndpointID: "ep-hot", EventType: "order.paid", Payload: []byte(`{}`)})
+	dispMarkErr, _ := NewDispatcher(failMarkStore,
+		WithClock(clk),
+		WithWorkerID("w-markerr"),
+		WithConcurrency(1),
+		WithHTTPClient(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		})}),
+	)
+	if _, err := dispMarkErr.PollOnce(ctx); err != nil {
+		t.Fatalf("PollOnce markErr: %v", err)
+	}
+	if got := store.successCalls.Load(); got != 0 {
+		t.Fatalf("expected MarkDelivered error not to call RecordEndpointSuccess, got %d", got)
+	}
+}
+
+type markDeliveredErrStore struct {
+	*countingSuccessStore
+	err error
+}
+
+func (s *markDeliveredErrStore) MarkDelivered(context.Context, string, string, time.Time) error {
+	return s.err
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

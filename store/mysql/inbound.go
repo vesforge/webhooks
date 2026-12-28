@@ -145,32 +145,40 @@ func (i *InboundStore) PruneInbound(ctx context.Context, expiredBefore time.Time
 			return tx.Commit()
 		}
 
-		placeholders := make([]string, len(keys))
-		args := make([]any, 0, len(keys)*2+1)
-		for idx, k := range keys {
-			placeholders[idx] = "(?, ?)"
-			args = append(args, k.source, k.eventID)
-		}
-		args = append(args, cutoff)
+		chunkSize := batchChunkSize / 2
+		var totalDeleted int64
+		for start := 0; start < len(keys); start += chunkSize {
+			end := min(start+chunkSize, len(keys))
+			chunk := keys[start:end]
 
-		delQuery := fmt.Sprintf(`
-			DELETE FROM %s
-			WHERE (source, event_id) IN (%s)
-			  AND expires_at < ?
-		`, table, strings.Join(placeholders, ", "))
+			placeholders := make([]string, len(chunk))
+			args := make([]any, 0, len(chunk)*2+1)
+			for idx, k := range chunk {
+				placeholders[idx] = "(?, ?)"
+				args = append(args, k.source, k.eventID)
+			}
+			args = append(args, cutoff)
 
-		res, err := tx.ExecContext(ctx, delQuery, args...)
-		if err != nil {
-			return fmt.Errorf("mysql: prune inbound events: %w", err)
-		}
-		affected, err := res.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("mysql: prune inbound rows affected: %w", err)
+			delQuery := fmt.Sprintf(`
+				DELETE FROM %s
+				WHERE (source, event_id) IN (%s)
+				  AND expires_at < ?
+			`, table, strings.Join(placeholders, ", "))
+
+			res, err := tx.ExecContext(ctx, delQuery, args...)
+			if err != nil {
+				return fmt.Errorf("mysql: prune inbound events: %w", err)
+			}
+			affected, err := res.RowsAffected()
+			if err != nil {
+				return fmt.Errorf("mysql: prune inbound rows affected: %w", err)
+			}
+			totalDeleted += affected
 		}
 		if err := tx.Commit(); err != nil {
 			return fmt.Errorf("mysql: commit prune inbound tx: %w", err)
 		}
-		deleted = affected
+		deleted = totalDeleted
 		return nil
 	})
 	return deleted, err

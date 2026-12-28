@@ -82,7 +82,7 @@ type Config struct {
 	// ErrorHandler optionally receives dispatcher store/processing errors.
 	ErrorHandler func(error)
 
-	// Logger optionally logs dispatcher errors when ErrorHandler is nil.
+	// Logger optionally logs dispatcher errors and disables the default console error fallback when ErrorHandler is nil.
 	Logger *slog.Logger
 
 	// PruneAfter sets the retention age used by webhooks:prune (default: 7 days).

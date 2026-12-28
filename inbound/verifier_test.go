@@ -552,6 +552,12 @@ func TestHMACRejectsTimestampHeaderWithoutSignedTemplate(t *testing.T) {
 	if !errors.Is(err, inbound.ErrInvalidHMACConfig) {
 		t.Fatalf("expected ErrInvalidHMACConfig when TimestampHeader set without SignedTemplate, got %v", err)
 	}
+	if _, err := inbound.NewHMAC(inbound.HMACConfig{
+		HeaderName:      "X-Sig",
+		TimestampHeader: "   ",
+	}, []string{"secret"}); !errors.Is(err, inbound.ErrInvalidHMACConfig) {
+		t.Fatalf("expected ErrInvalidHMACConfig for whitespace-only TimestampHeader, got %v", err)
+	}
 }
 
 type funcClock func() time.Time

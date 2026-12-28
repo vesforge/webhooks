@@ -3,6 +3,7 @@ package outbound
 import (
 	"crypto/tls"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -278,4 +279,29 @@ func TestSafeClient_BlocksLoopbackRedirectsAndTimeouts(t *testing.T) {
 			t.Fatalf("ValidateTargetURL(%q) = %v, want ErrInvalidTargetURL", bad, err)
 		}
 	}
+
+	// safeRoundTripper must close req.Body when URL validation fails.
+	httpsOnlyClient := SafeClient()
+	body1 := &closeTrackBody{}
+	req1, _ := http.NewRequest(http.MethodPost, "http://example.com/hook", body1)
+	if _, err := httpsOnlyClient.Transport.RoundTrip(req1); !errors.Is(err, ErrInvalidTargetURL) {
+		t.Fatalf("expected ErrInvalidTargetURL for http:// on SafeClient, got %v", err)
+	}
+	if !body1.closed {
+		t.Fatal("expected req.Body closed when ValidateTargetURL fails")
+	}
+
+	body2 := &closeTrackBody{}
+	req2 := &http.Request{Method: http.MethodPost, Body: body2}
+	if _, err := httpsOnlyClient.Transport.RoundTrip(req2); !errors.Is(err, ErrInvalidTargetURL) {
+		t.Fatalf("expected ErrInvalidTargetURL for nil req.URL, got %v", err)
+	}
+	if !body2.closed {
+		t.Fatal("expected req.Body closed when req.URL is nil")
+	}
 }
+
+type closeTrackBody struct{ closed bool }
+
+func (b *closeTrackBody) Read([]byte) (int, error) { return 0, io.EOF }
+func (b *closeTrackBody) Close() error             { b.closed = true; return nil }

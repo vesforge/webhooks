@@ -1060,3 +1060,54 @@ func TestInboundStoreInsertIgnoreFirstReclaimAndDeadlockRetry(t *testing.T) {
 		t.Fatalf("expected 2 statements from MySQL splitStatements, got %d: %#v", len(stmts), stmts)
 	}
 }
+
+type zeroMySQLNumErr struct{ Number int }
+
+func (zeroMySQLNumErr) Error() string { return "Error 1062: Duplicate entry" }
+
+type codeMySQLNumErr struct {
+	Number uint16
+	msg    string
+}
+
+func (e codeMySQLNumErr) Error() string { return e.msg }
+
+func TestHasMySQLErrorNumberAndChunkedPruneInbound(t *testing.T) {
+	if !isDuplicateKeyError(zeroMySQLNumErr{Number: 0}) {
+		t.Fatal("expected Number=0 not to suppress duplicate key fallback")
+	}
+	if !isDuplicateKeyError(errors.Join(codeMySQLNumErr{Number: 1406, msg: "too long"}, codeMySQLNumErr{Number: 1062, msg: "dup"})) {
+		t.Fatal("expected errors.Join containing 1062 to match duplicate key")
+	}
+	if !isDeadlockError(errors.Join(codeMySQLNumErr{Number: 1406, msg: "too long"}, codeMySQLNumErr{Number: 1213, msg: "deadlock"})) {
+		t.Fatal("expected errors.Join containing 1213 to match deadlock")
+	}
+
+	total := (batchChunkSize / 2) + 5
+	data := make([][]driver.Value, total)
+	for i := range total {
+		data[i] = []driver.Value{"stripe", "evt-" + string(rune('a'+(i%26))) + "-" + string(rune('a'+((i/26)%26)))}
+	}
+	var deleteCalls int
+	state := &mockDBState{
+		queryFn: func(_ string, _ []driver.NamedValue, _ bool) (driver.Rows, error) {
+			return &mockRows{cols: []string{"source", "event_id"}, data: data}, nil
+		},
+		execFn: func(query string, _ []driver.NamedValue, _ bool) (driver.Result, error) {
+			if strings.Contains(query, "DELETE FROM") {
+				deleteCalls++
+				return driver.RowsAffected(1), nil
+			}
+			return driver.RowsAffected(0), nil
+		},
+	}
+	db := newMockSQLDB(t, state)
+	store, _ := New(db)
+	deleted, err := store.PruneInbound(context.Background(), time.Now().UTC(), total)
+	if err != nil {
+		t.Fatalf("PruneInbound chunked: %v", err)
+	}
+	if deleteCalls != 2 || deleted != 2 {
+		t.Fatalf("expected 2 chunked DELETE calls and deleted=2, got calls=%d deleted=%d", deleteCalls, deleted)
+	}
+}

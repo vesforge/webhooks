@@ -684,13 +684,17 @@ func normalizeAndValidateHMACConfig(cfg HMACConfig) (HMACConfig, error) {
 		return HMACConfig{}, ErrInvalidHMACConfig
 	}
 
+	if cfg.TimestampHeader != "" && strings.TrimSpace(cfg.TimestampHeader) == "" {
+		return HMACConfig{}, ErrInvalidHMACConfig
+	}
+	cfg.TimestampHeader = strings.TrimSpace(cfg.TimestampHeader)
 	if cfg.SignedTemplate != "" && cfg.SignedTemplate != "timestamp.body" {
 		return HMACConfig{}, ErrInvalidHMACConfig
 	}
-	if strings.TrimSpace(cfg.TimestampHeader) != "" && cfg.SignedTemplate == "" {
+	if cfg.TimestampHeader != "" && cfg.SignedTemplate == "" {
 		return HMACConfig{}, ErrInvalidHMACConfig
 	}
-	if cfg.SignedTemplate == "timestamp.body" && strings.TrimSpace(cfg.TimestampHeader) == "" {
+	if cfg.SignedTemplate == "timestamp.body" && cfg.TimestampHeader == "" {
 		return HMACConfig{}, ErrInvalidHMACConfig
 	}
 

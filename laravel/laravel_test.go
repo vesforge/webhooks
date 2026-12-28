@@ -12,8 +12,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -974,6 +976,7 @@ func TestPruneCommand(t *testing.T) {
 type recordedExec struct {
 	query string
 	inTx  bool
+	args  []driver.NamedValue
 }
 
 type fakeLaravelDriver struct {
@@ -1007,10 +1010,23 @@ func (d *fakeLaravelDriver) setQueryRow(vals []driver.Value) {
 	d.queryRow = vals
 }
 
-func (d *fakeLaravelDriver) recordExec(q string, inTx bool) {
+func (d *fakeLaravelDriver) recordExec(q string, inTx bool, args []driver.NamedValue) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.execs = append(d.execs, recordedExec{query: q, inTx: inTx})
+	copied := make([]driver.NamedValue, len(args))
+	copy(copied, args)
+	d.execs = append(d.execs, recordedExec{query: q, inTx: inTx, args: copied})
+}
+
+func (d *fakeLaravelDriver) lastMaxAttempts() any {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for i := len(d.execs) - 1; i >= 0; i-- {
+		if strings.Contains(d.execs[i].query, "webhook_deliveries") && len(d.execs[i].args) > 7 {
+			return d.execs[i].args[7].Value
+		}
+	}
+	return nil
 }
 
 func (d *fakeLaravelDriver) execQueries() []string {
@@ -1069,9 +1085,9 @@ func (c *fakeConn) BeginTx(_ context.Context, _ driver.TxOptions) (driver.Tx, er
 	c.inTx = true
 	return fakeTx{conn: c}, nil
 }
-func (c *fakeConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+func (c *fakeConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	if c.drv != nil {
-		c.drv.recordExec(query, c.inTx)
+		c.drv.recordExec(query, c.inTx, args)
 	}
 	return driver.RowsAffected(0), nil
 }
@@ -1173,5 +1189,84 @@ func TestPruneCommandHonorsZeroOlderThan(t *testing.T) {
 	}
 	if cmd.olderThanSet || cmd.olderThan != defaultPruneAfter {
 		t.Fatalf("expected Flags() to reset olderThan state, got olderThan=%v set=%v", cmd.olderThan, cmd.olderThanSet)
+	}
+}
+
+func TestDispatchCommandConfigWiringAndNilPool(t *testing.T) {
+	store := core.NewMemoryStore()
+	jitter := 0.25
+	var errHandled atomic.Bool
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	cmd := &dispatchCommand{
+		storeOverride: store,
+		cfg: Config{
+			Concurrency:        4,
+			JitterFraction:     &jitter,
+			DefaultMaxAttempts: 9,
+			BlockedCIDRs:       []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")},
+			ErrorHandler:       func(error) { errHandled.Store(true) },
+			Logger:             logger,
+		},
+	}
+
+	// Canceled ctx causes dispatcher.Run to return nil after validating all wired options.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var out, errBuf bytes.Buffer
+	if err := cmd.Run(ctx, console.New(nil, &out, &errBuf)); err != nil {
+		t.Fatalf("dispatchCommand.Run with new Config fields: %v", err)
+	}
+
+	// Out-of-range JitterFraction is clamped to [0, 0.5] and accepted by NewDispatcher.
+	highJitter := 0.9
+	highCmd := &dispatchCommand{
+		storeOverride: store,
+		cfg:           Config{JitterFraction: &highJitter},
+	}
+	if err := highCmd.Run(ctx, console.New(nil, &out, &errBuf)); err != nil {
+		t.Fatalf("expected dispatchCommand.Run to clamp JitterFraction=0.9 cleanly, got %v", err)
+	}
+
+	// Package.Enqueue forwards DefaultMaxAttempts to outbound.Enqueue.
+	pgDrv := &fakeLaravelDriver{scheme: "testpgmax", dialect: db.Postgres}
+	app, err := laravel.New(laravel.Options{
+		Env:     config.NewEnv(nil),
+		Drivers: []db.Driver{pgDrv},
+		Configure: func(cfg *config.Config, _ *config.Env) {
+			cfg.Database.URL = "testpgmax://localhost/app"
+		},
+	})
+	if err != nil {
+		t.Fatalf("laravel.New: %v", err)
+	}
+	defer func() { _ = app.Close() }()
+	pkg := New(Config{DefaultMaxAttempts: 7})
+	appCtx := app.Context(context.Background())
+	pgDrv.setQueryRow([]driver.Value{
+		"ep-1", "https://example.com/hook", "sec", "", nil,
+		[]byte("[]"), "active", int64(0), "closed", nil, nil, "", []byte("{}"),
+		time.Now().UTC(), time.Now().UTC(),
+	})
+	ids, err := pkg.Enqueue(appCtx, outbound.EnqueueRequest{
+		EndpointID: "ep-1",
+		EventType:  "order.paid",
+		Payload:    []byte(`{}`),
+	})
+	if err != nil || len(ids) != 1 {
+		t.Fatalf("Package.Enqueue: ids=%v err=%v", ids, err)
+	}
+	if got := pgDrv.lastMaxAttempts(); got != int64(7) {
+		t.Fatalf("expected DefaultMaxAttempts=7 forwarded to InsertDeliveries, got %v", got)
+	}
+
+	// Nil/empty context without a DB pool returns ErrDatabaseUnavailable.
+	if _, err := StoresFromContext(context.Background(), Config{}); !errors.Is(err, ErrDatabaseUnavailable) {
+		t.Fatalf("expected ErrDatabaseUnavailable for empty context, got %v", err)
+	}
+	//lint:ignore SA1012 intentionally verify nil context returns ErrDatabaseUnavailable
+	//nolint:staticcheck // intentionally verify nil context returns ErrDatabaseUnavailable
+	if _, err := safeResolveDB(nil, ""); !errors.Is(err, ErrDatabaseUnavailable) {
+		t.Fatalf("expected ErrDatabaseUnavailable for nil context, got %v", err)
 	}
 }

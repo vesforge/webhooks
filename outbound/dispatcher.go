@@ -776,11 +776,17 @@ func (d *Dispatcher) processDelivery(ctx context.Context, delivery core.Delivery
 
 	if succeeded {
 		doneAt := d.clock.Now().UTC()
-		d.reportError(d.store.MarkDelivered(writeCtx, delivery.ID, d.workerID, doneAt))
-		needsReset := ep.ConsecutiveFailures > 0 || ep.CircuitState != core.CircuitClosed
-		validProbe := isHalfOpenProbe && doneAt.Before(probeLeaseUntil)
-		if !leaseExpired && (needsReset || validProbe) {
-			d.reportError(d.store.RecordEndpointSuccess(writeCtx, ep.ID, doneAt))
+		markErr := d.store.MarkDelivered(writeCtx, delivery.ID, d.workerID, doneAt)
+		d.reportError(markErr)
+		stillLeased := delivery.LockedUntil == nil || delivery.LockedUntil.After(doneAt)
+		if markErr == nil && stillLeased {
+			if isHalfOpenProbe {
+				if doneAt.Before(probeLeaseUntil) {
+					d.reportError(d.store.RecordEndpointSuccess(writeCtx, ep.ID, doneAt))
+				}
+			} else if ep.ConsecutiveFailures > 0 || ep.CircuitState != core.CircuitClosed {
+				d.reportError(d.store.RecordEndpointSuccess(writeCtx, ep.ID, doneAt))
+			}
 		}
 		return
 	}
