@@ -21,11 +21,8 @@ type EndpointStore struct {
 
 // CreateEndpoint persists a new endpoint, returning core.ErrEndpointAlreadyExists on duplicate IDs.
 func (e *EndpointStore) CreateEndpoint(ctx context.Context, ep core.Endpoint) error {
-	if ep.ID == "" {
-		return core.ErrEmptyEndpointID
-	}
-	if ep.URL == "" {
-		return core.ErrEmptyURL
+	if err := core.ValidateEndpoint(ep); err != nil {
+		return err
 	}
 
 	status := ep.Status
@@ -38,15 +35,15 @@ func (e *EndpointStore) CreateEndpoint(ctx context.Context, ep core.Endpoint) er
 	}
 	createdAt := ep.CreatedAt
 	if createdAt.IsZero() {
-		createdAt = time.Now().UTC()
+		createdAt = time.Now().UTC().Truncate(time.Microsecond)
 	} else {
-		createdAt = createdAt.UTC()
+		createdAt = createdAt.UTC().Truncate(time.Microsecond)
 	}
 	updatedAt := ep.UpdatedAt
 	if updatedAt.IsZero() {
 		updatedAt = createdAt
 	} else {
-		updatedAt = updatedAt.UTC()
+		updatedAt = updatedAt.UTC().Truncate(time.Microsecond)
 	}
 
 	eventTypesJSON, err := marshalStringSlice(ep.EventTypes)
@@ -119,17 +116,14 @@ func (e *EndpointStore) GetEndpoint(ctx context.Context, id string) (core.Endpoi
 
 // UpdateEndpoint updates mutable configuration fields (URL, EventTypes, Metadata, UpdatedAt) of an existing endpoint.
 func (e *EndpointStore) UpdateEndpoint(ctx context.Context, ep core.Endpoint) error {
-	if ep.ID == "" {
-		return core.ErrEmptyEndpointID
-	}
-	if ep.URL == "" {
-		return core.ErrEmptyURL
+	if err := core.ValidateEndpoint(ep); err != nil {
+		return err
 	}
 	updatedAt := ep.UpdatedAt
 	if updatedAt.IsZero() {
-		updatedAt = time.Now().UTC()
+		updatedAt = time.Now().UTC().Truncate(time.Microsecond)
 	} else {
-		updatedAt = updatedAt.UTC()
+		updatedAt = updatedAt.UTC().Truncate(time.Microsecond)
 	}
 
 	eventTypesJSON, err := marshalStringSlice(ep.EventTypes)
@@ -181,13 +175,13 @@ func (e *EndpointStore) RotateEndpointSecret(ctx context.Context, id, newSecret 
 	}
 	updatedAt := now
 	if updatedAt.IsZero() {
-		updatedAt = time.Now().UTC()
+		updatedAt = time.Now().UTC().Truncate(time.Microsecond)
 	} else {
-		updatedAt = updatedAt.UTC()
+		updatedAt = updatedAt.UTC().Truncate(time.Microsecond)
 	}
 	var prevExp *time.Time
 	if !previousExpiresAt.IsZero() {
-		t := previousExpiresAt.UTC()
+		t := previousExpiresAt.UTC().Truncate(time.Microsecond)
 		prevExp = &t
 	}
 
@@ -383,7 +377,7 @@ func (e *EndpointStore) RecordEndpointSuccess(ctx context.Context, id string, no
 		WHERE id = ?
 	`, table)
 
-	res, err := e.store.txOrDB(ctx).ExecContext(ctx, query, now.UTC(), id)
+	res, err := e.store.txOrDB(ctx).ExecContext(ctx, query, now.UTC().Truncate(time.Microsecond), id)
 	if err != nil {
 		return fmt.Errorf("mysql: record endpoint success: %w", err)
 	}
@@ -493,7 +487,7 @@ func (e *EndpointStore) TryAcquireHalfOpenProbe(ctx context.Context, id string, 
 		return false, core.ErrEmptyEndpointID
 	}
 
-	nowUTC := now.UTC()
+	nowUTC := now.UTC().Truncate(time.Microsecond)
 	leaseUntil := nowUTC.Add(probeLease)
 	query := fmt.Sprintf(`
 		UPDATE %s
@@ -534,7 +528,7 @@ func (e *EndpointStore) EnableEndpoint(ctx context.Context, id string, now time.
 		WHERE id = ?
 	`, e.store.tableName("webhook_endpoints"))
 
-	res, err := e.store.txOrDB(ctx).ExecContext(ctx, query, now.UTC(), id)
+	res, err := e.store.txOrDB(ctx).ExecContext(ctx, query, now.UTC().Truncate(time.Microsecond), id)
 	if err != nil {
 		return fmt.Errorf("mysql: enable endpoint: %w", err)
 	}
@@ -559,7 +553,7 @@ func (e *EndpointStore) DisableEndpoint(ctx context.Context, id, reason string, 
 	if id == "" {
 		return core.ErrEmptyEndpointID
 	}
-	nowUTC := now.UTC()
+	nowUTC := now.UTC().Truncate(time.Microsecond)
 	safeReason := core.SanitizeUTF8(reason, 4096)
 	query := fmt.Sprintf(`
 		UPDATE %s
@@ -690,5 +684,5 @@ func nullableTime(t *time.Time) any {
 	if t == nil {
 		return nil
 	}
-	return t.UTC()
+	return t.UTC().Truncate(time.Microsecond)
 }

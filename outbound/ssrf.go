@@ -49,12 +49,14 @@ var blockedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("64:ff9b::/96"),       // NAT64 well-known prefix
 	netip.MustParsePrefix("64:ff9b:1::/48"),     // NAT64 local-use prefix
 	netip.MustParsePrefix("100::/64"),           // Discard-only prefix
+	netip.MustParsePrefix("2001::/23"),          // IETF protocol assignments (incl. Teredo, PCP anycast, benchmarking, ORCHID)
 	netip.MustParsePrefix("2001::/32"),          // Teredo
 	netip.MustParsePrefix("2001:2::/48"),        // Benchmarking
 	netip.MustParsePrefix("2001:10::/28"),       // ORCHID (deprecated, RFC 4843)
 	netip.MustParsePrefix("2001:20::/28"),       // ORCHIDv2 (RFC 7343)
 	netip.MustParsePrefix("2001:db8::/32"),      // Documentation
 	netip.MustParsePrefix("2002::/16"),          // 6to4
+	netip.MustParsePrefix("2620:4f:8000::/48"),  // AS112 direct delegation (RFC 7534)
 	netip.MustParsePrefix("3fff::/20"),          // Documentation (RFC 9637)
 	netip.MustParsePrefix("5f00::/16"),          // SRv6 SIDs (RFC 9602)
 	netip.MustParsePrefix("fc00::/7"),           // Unique Local Addresses (incl. fd00:ec2::254)
@@ -287,7 +289,7 @@ func ValidateTargetURL(rawURL string, opts ...SSRFOption) error {
 		return fmt.Errorf("%w: non-canonical IPv4 host %q", ErrInvalidTargetURL, host)
 	} else if !policy.allowLoopback && (host == "localhost" || strings.HasSuffix(host, ".localhost")) {
 		return fmt.Errorf("%w: blocked host %q", ErrSSRFBlocked, host)
-	} else if host == "metadata.google.internal" || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+	} else if host == "metadata.google.internal" || host == "metadata.goog" || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
 		return fmt.Errorf("%w: blocked host %q", ErrSSRFBlocked, host)
 	}
 

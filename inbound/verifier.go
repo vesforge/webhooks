@@ -144,7 +144,7 @@ func WithHMACConfig(cfg HMACConfig) Option {
 // WithIDHeader sets a header name from which VerifiedEvent.ID is extracted.
 func WithIDHeader(header string) Option {
 	return func(v *Verifier) {
-		v.idHeader = header
+		v.idHeader = strings.TrimSpace(header)
 	}
 }
 
@@ -654,7 +654,9 @@ func decodeSecrets(scheme Scheme, secrets []string) ([][]byte, error) {
 }
 
 func normalizeAndValidateHMACConfig(cfg HMACConfig) (HMACConfig, error) {
-	if strings.TrimSpace(cfg.HeaderName) == "" {
+	cfg.HeaderName = strings.TrimSpace(cfg.HeaderName)
+	cfg.IDHeader = strings.TrimSpace(cfg.IDHeader)
+	if cfg.HeaderName == "" {
 		return HMACConfig{}, ErrInvalidHMACConfig
 	}
 	if cfg.Hash == "" {

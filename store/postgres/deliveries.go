@@ -42,6 +42,11 @@ func (d *DeliveryStore) InsertDeliveries(ctx context.Context, deliveries []core.
 		exec = ownedTx
 	}
 	nowFallback := time.Now().UTC()
+	for _, del := range deliveries {
+		if err := core.ValidateDelivery(del); err != nil {
+			return err
+		}
+	}
 
 	for start := 0; start < len(deliveries); start += insertBatchSize {
 		end := min(start+insertBatchSize, len(deliveries))
@@ -136,8 +141,11 @@ func (d *DeliveryStore) InsertDeliveries(ctx context.Context, deliveries []core.
 // ClaimBatch atomically claims up to limit ready deliveries using FOR UPDATE SKIP LOCKED.
 // Ready pending deliveries are claimed first; remaining capacity is filled with expired processing leases.
 func (d *DeliveryStore) ClaimBatch(ctx context.Context, workerID string, limit int, leaseDuration time.Duration, now time.Time) ([]core.Delivery, error) {
-	if workerID == "" {
-		return nil, core.ErrEmptyWorkerID
+	if err := core.ValidateWorkerID(workerID); err != nil {
+		return nil, err
+	}
+	if leaseDuration <= 0 {
+		return nil, core.ErrInvalidLeaseDuration
 	}
 	if limit <= 0 {
 		return nil, nil
@@ -147,12 +155,17 @@ func (d *DeliveryStore) ClaimBatch(ctx context.Context, workerID string, limit i
 	leaseEnd := nowUTC.Add(leaseDuration)
 	table := d.store.tableName("webhook_deliveries")
 
-	pendingQuery := fmt.Sprintf(`
+	// A single statement claims pending rows first, then expired processing leases, so the
+	// claim is atomic: no row can be taken by two workers between a pending and an expired pass.
+	query := fmt.Sprintf(`
 		WITH next_batch AS (
 			SELECT id
 			FROM %s
-			WHERE status = 'pending' AND available_at <= $1
-			ORDER BY available_at ASC, id ASC
+			WHERE (status = 'pending' AND available_at <= $1)
+			   OR (status = 'processing' AND locked_until <= $1)
+			ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END,
+			         CASE WHEN status = 'pending' THEN available_at ELSE locked_until END ASC,
+			         id ASC
 			LIMIT $2
 			FOR UPDATE SKIP LOCKED
 		)
@@ -168,37 +181,9 @@ func (d *DeliveryStore) ClaimBatch(ctx context.Context, workerID string, limit i
 		          d.locked_until, d.locked_by, d.last_error, d.created_at, d.delivered_at
 	`, table, table)
 
-	deliveries, err := d.claimQuery(ctx, pendingQuery, nowUTC, limit, workerID, leaseEnd)
+	deliveries, err := d.claimQuery(ctx, query, nowUTC, limit, workerID, leaseEnd)
 	if err != nil {
 		return nil, err
-	}
-	if len(deliveries) < limit {
-		expiredQuery := fmt.Sprintf(`
-			WITH next_batch AS (
-				SELECT id
-				FROM %s
-				WHERE status = 'processing' AND locked_until <= $1
-				ORDER BY locked_until ASC, id ASC
-				LIMIT $2
-				FOR UPDATE SKIP LOCKED
-			)
-			UPDATE %s AS d
-			SET status = 'processing',
-			    attempts = d.attempts + 1,
-			    locked_by = $3,
-			    locked_until = $4
-			FROM next_batch
-			WHERE d.id = next_batch.id
-			RETURNING d.id, d.endpoint_id, d.event_type, d.payload, d.headers,
-			          d.status, d.attempts, d.max_attempts, d.available_at,
-			          d.locked_until, d.locked_by, d.last_error, d.created_at, d.delivered_at
-		`, table, table)
-
-		expired, err := d.claimQuery(ctx, expiredQuery, nowUTC, limit-len(deliveries), workerID, leaseEnd)
-		if err != nil {
-			return nil, err
-		}
-		deliveries = append(deliveries, expired...)
 	}
 	slices.SortFunc(deliveries, func(a, b core.Delivery) int {
 		if c := a.AvailableAt.Compare(b.AvailableAt); c != 0 {
@@ -339,6 +324,7 @@ func (d *DeliveryStore) GetDelivery(ctx context.Context, id string) (core.Delive
 }
 
 // ListDeliveries returns deliveries matching filter ordered by created_at ASC, id ASC.
+// Limit <= 0 defaults to core.DefaultListDeliveriesLimit; larger values are capped at core.MaxListDeliveriesLimit.
 func (d *DeliveryStore) ListDeliveries(ctx context.Context, filter core.DeliveryFilter) ([]core.Delivery, error) {
 	var (
 		clauses []string
@@ -361,11 +347,8 @@ func (d *DeliveryStore) ListDeliveries(ctx context.Context, filter core.Delivery
 	if len(clauses) > 0 {
 		whereClause = "WHERE " + strings.Join(clauses, " AND ")
 	}
-	limitClause := ""
-	if filter.Limit > 0 {
-		args = append(args, filter.Limit)
-		limitClause = fmt.Sprintf("LIMIT $%d", len(args))
-	}
+	args = append(args, core.ClampDeliveryLimit(filter.Limit))
+	limitClause := fmt.Sprintf("LIMIT $%d", len(args))
 	offsetClause := ""
 	if filter.Offset > 0 {
 		args = append(args, filter.Offset)

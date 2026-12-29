@@ -128,6 +128,11 @@ func (ep Endpoint) String() string {
 		ep.ID, ep.URL, secret, prevSecret, ep.Status, ep.CircuitState, ep.ConsecutiveFailures)
 }
 
+// GoString redacts signing secrets for fmt's %#v verb.
+func (ep Endpoint) GoString() string {
+	return ep.String()
+}
+
 // Delivery represents a queued or processed outbound webhook delivery record.
 type Delivery struct {
 	ID          string

@@ -24,6 +24,9 @@ type InboundStore struct {
 // When called inside a caller transaction on a duplicate or expired-reclaim key,
 // LAST_INSERT_ID(1)/(2) overwrites the connection's session LAST_INSERT_ID() value.
 func (i *InboundStore) RecordIfAbsent(ctx context.Context, source, eventID string, receivedAt, expiresAt time.Time) (bool, error) {
+	if err := core.ValidateInboundKey(source, eventID); err != nil {
+		return false, err
+	}
 	table := i.store.tableName("webhook_inbound_events")
 	nowUTC := receivedAt.UTC().Truncate(time.Microsecond)
 	expUTC := expiresAt.UTC().Truncate(time.Microsecond)
@@ -76,6 +79,9 @@ func (i *InboundStore) RecordIfAbsent(ctx context.Context, source, eventID strin
 
 // DeleteInbound removes an inbound deduplication marker so retries can be processed again.
 func (i *InboundStore) DeleteInbound(ctx context.Context, source, eventID string) error {
+	if err := core.ValidateInboundKey(source, eventID); err != nil {
+		return err
+	}
 	query := fmt.Sprintf(`DELETE FROM %s WHERE source = ? AND event_id = ?`, i.store.tableName("webhook_inbound_events"))
 	if _, err := i.store.txOrDB(ctx).ExecContext(ctx, query, source, eventID); err != nil {
 		return fmt.Errorf("mysql: delete inbound event: %w", err)

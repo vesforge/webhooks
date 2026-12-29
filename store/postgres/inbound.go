@@ -19,6 +19,9 @@ type InboundStore struct {
 // or reclaims an expired entry whose expires_at <= receivedAt.
 // It returns true when the event was recorded or reclaimed, or false when an active marker exists.
 func (i *InboundStore) RecordIfAbsent(ctx context.Context, source, eventID string, receivedAt, expiresAt time.Time) (bool, error) {
+	if err := core.ValidateInboundKey(source, eventID); err != nil {
+		return false, err
+	}
 	table := i.store.tableName("webhook_inbound_events")
 	query := fmt.Sprintf(`
 		INSERT INTO %s AS e (source, event_id, received_at, expires_at)
@@ -47,6 +50,9 @@ func (i *InboundStore) RecordIfAbsent(ctx context.Context, source, eventID strin
 
 // DeleteInbound removes an inbound deduplication marker so retries can be processed again.
 func (i *InboundStore) DeleteInbound(ctx context.Context, source, eventID string) error {
+	if err := core.ValidateInboundKey(source, eventID); err != nil {
+		return err
+	}
 	query := fmt.Sprintf(`DELETE FROM %s WHERE source = $1 AND event_id = $2`, i.store.tableName("webhook_inbound_events"))
 	if _, err := i.store.txOrDB(ctx).ExecContext(ctx, query, source, eventID); err != nil {
 		return fmt.Errorf("postgres: delete inbound event: %w", err)

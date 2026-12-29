@@ -2,6 +2,7 @@ package webhooks
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -76,6 +77,15 @@ type VerifyWebhook struct {
 
 	// Clock optionally supplies the current time for timestamp and dedup checks.
 	Clock core.Clock
+
+	// ReleaseErrorHandler, when set, receives errors from releasing the deduplication marker
+	// after a 5xx response or panic. Without it such errors are dropped.
+	ReleaseErrorHandler func(r *http.Request, err error)
+
+	// ConfigErrorHandler, when set, receives verifier configuration or deduplication store
+	// resolution errors that otherwise only produce a generic HTTP 500. Prefer NewVerifyWebhook
+	// so most configuration errors are caught at startup.
+	ConfigErrorHandler func(err error)
 }
 
 // Handle verifies the inbound webhook request and injects VerifiedEvent into r.Context().
@@ -97,18 +107,54 @@ func (m VerifyWebhook) Handle(r *web.Request, next web.Next) *web.Response {
 	reqCtx := r.Context()
 	r = r.WithHTTP(r.Request.WithContext(inbound.WithVerifiedEvent(reqCtx, ev)))
 
+	release := func() {
+		if relErr := verifier.ReleaseDedup(reqCtx, ev.ID); relErr != nil && m.ReleaseErrorHandler != nil {
+			m.ReleaseErrorHandler(r.Request, relErr)
+		}
+	}
 	defer func() {
 		if recVal := recover(); recVal != nil {
-			_ = verifier.ReleaseDedup(reqCtx, ev.ID)
+			release()
 			panic(recVal)
 		}
 	}()
 
 	resp := next(r)
 	if resp != nil && resp.Status >= http.StatusInternalServerError {
-		_ = verifier.ReleaseDedup(reqCtx, ev.ID)
+		release()
 	}
 	return resp
+}
+
+// NewVerifyWebhook validates cfg eagerly and, whenever possible, pre-builds the
+// inbound.Verifier once so per-request handling does no configuration work and
+// misconfiguration (bad secrets, scheme, HMAC config) surfaces at startup.
+//
+// When Deduplicate is set without a Deduplicator, the store-backed Deduplicator can
+// only be resolved from a request; the configuration is still validated eagerly but
+// the Verifier is built lazily per request.
+func NewVerifyWebhook(cfg VerifyWebhook) (VerifyWebhook, error) {
+	if cfg.Verifier != nil {
+		return cfg, nil
+	}
+	needsRequestStore := cfg.Deduplicate && cfg.Deduplicator == nil
+	v, err := cfg.buildVerifier(nil)
+	if err != nil {
+		return VerifyWebhook{}, fmt.Errorf("webhooks: invalid VerifyWebhook configuration: %w", err)
+	}
+	if !needsRequestStore {
+		cfg.Verifier = v
+	}
+	return cfg, nil
+}
+
+// MustVerifyWebhook is like NewVerifyWebhook but panics on configuration errors.
+func MustVerifyWebhook(cfg VerifyWebhook) VerifyWebhook {
+	m, err := NewVerifyWebhook(cfg)
+	if err != nil {
+		panic(err)
+	}
+	return m
 }
 
 func (m VerifyWebhook) resolveVerifier(r *web.Request) (*inbound.Verifier, *web.Response) {
@@ -116,6 +162,43 @@ func (m VerifyWebhook) resolveVerifier(r *web.Request) (*inbound.Verifier, *web.
 		return m.Verifier, nil
 	}
 
+	var dedup inbound.Deduplicator
+	if m.Deduplicate || m.Deduplicator != nil {
+		dedup = m.Deduplicator
+		if dedup == nil {
+			st, err := StoresFromContext(r, Config{
+				Connection:  m.Connection,
+				Schema:      m.Schema,
+				TablePrefix: m.TablePrefix,
+			})
+			if err != nil {
+				m.reportConfigError(err)
+				return nil, plainError(http.StatusInternalServerError, "failed to resolve deduplication store")
+			}
+			dedup, err = inbound.NewStoreDeduplicator(st)
+			if err != nil {
+				m.reportConfigError(err)
+				return nil, plainError(http.StatusInternalServerError, "failed to initialize deduplication store")
+			}
+		}
+	}
+
+	verifier, err := m.buildVerifier(dedup)
+	if err != nil {
+		m.reportConfigError(err)
+		return nil, plainError(http.StatusInternalServerError, "invalid webhook verifier configuration")
+	}
+	return verifier, nil
+}
+
+func (m VerifyWebhook) reportConfigError(err error) {
+	if m.ConfigErrorHandler != nil {
+		m.ConfigErrorHandler(err)
+	}
+}
+
+// buildVerifier constructs the inbound.Verifier. dedup is attached when non-nil.
+func (m VerifyWebhook) buildVerifier(dedup inbound.Deduplicator) (*inbound.Verifier, error) {
 	scheme := m.Scheme
 	if scheme == "" {
 		scheme = inbound.SchemeStandardWebhooks
@@ -144,24 +227,7 @@ func (m VerifyWebhook) resolveVerifier(r *web.Request) (*inbound.Verifier, *web.
 	if m.Clock != nil {
 		opts = append(opts, inbound.WithClock(m.Clock))
 	}
-
-	if m.Deduplicate || m.Deduplicator != nil {
-		dedup := m.Deduplicator
-		if dedup == nil {
-			st, err := StoresFromContext(r, Config{
-				Connection:  m.Connection,
-				Schema:      m.Schema,
-				TablePrefix: m.TablePrefix,
-			})
-			if err != nil {
-				return nil, plainError(http.StatusInternalServerError, "failed to resolve deduplication store")
-			}
-			dedup, err = inbound.NewStoreDeduplicator(st)
-			if err != nil {
-				return nil, plainError(http.StatusInternalServerError, "failed to initialize deduplication store")
-			}
-		}
-
+	if dedup != nil {
 		var dedupOpts []inbound.DedupOption
 		if m.DedupSource != "" {
 			dedupOpts = append(dedupOpts, inbound.WithDedupSource(m.DedupSource))
@@ -171,14 +237,8 @@ func (m VerifyWebhook) resolveVerifier(r *web.Request) (*inbound.Verifier, *web.
 		}
 		opts = append(opts, inbound.WithDeduplicator(dedup, dedupOpts...))
 	}
-
-	verifier, err := inbound.NewVerifier(scheme, m.Secrets, opts...)
-	if err != nil {
-		return nil, plainError(http.StatusInternalServerError, "invalid webhook verifier configuration")
-	}
-	return verifier, nil
+	return inbound.NewVerifier(scheme, m.Secrets, opts...)
 }
-
 func mapVerifyError(err error, rejectDuplicates bool) *web.Response {
 	switch {
 	case errors.Is(err, inbound.ErrPayloadTooLarge):

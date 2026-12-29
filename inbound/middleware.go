@@ -57,9 +57,19 @@ func (v *Verifier) VerifyRequest(w http.ResponseWriter, r *http.Request) (Verifi
 type MiddlewareOption func(*middlewareConfig)
 
 type middlewareConfig struct {
-	rejectDuplicates bool
-	duplicateHandler http.HandlerFunc
-	errorHandler     func(w http.ResponseWriter, r *http.Request, err error)
+	rejectDuplicates  bool
+	duplicateHandler  http.HandlerFunc
+	errorHandler      func(w http.ResponseWriter, r *http.Request, err error)
+	releaseErrHandler func(r *http.Request, err error)
+}
+
+// WithReleaseErrorHandler registers a callback invoked when releasing a deduplication marker
+// fails after a 5xx response or panic. Without it such errors are dropped, which suppresses
+// sender retries until the marker expires.
+func WithReleaseErrorHandler(fn func(r *http.Request, err error)) MiddlewareOption {
+	return func(c *middlewareConfig) {
+		c.releaseErrHandler = fn
+	}
 }
 
 // WithRejectDuplicates controls whether duplicate webhooks return 409 Conflict instead of 200 OK.
@@ -126,14 +136,19 @@ func Middleware(v *Verifier, opts ...MiddlewareOption) func(http.Handler) http.H
 			ctx := WithVerifiedEvent(r.Context(), ev)
 			rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 			var panicked bool
+			release := func() {
+				if relErr := v.ReleaseDedup(r.Context(), ev.ID); relErr != nil && cfg.releaseErrHandler != nil {
+					cfg.releaseErrHandler(r, relErr)
+				}
+			}
 			defer func() {
 				if recVal := recover(); recVal != nil {
 					panicked = true
-					_ = v.ReleaseDedup(r.Context(), ev.ID)
+					release()
 					panic(recVal)
 				}
 				if !panicked && rec.status >= http.StatusInternalServerError {
-					_ = v.ReleaseDedup(r.Context(), ev.ID)
+					release()
 				}
 			}()
 			next.ServeHTTP(rec, r.WithContext(ctx))

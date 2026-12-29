@@ -551,6 +551,14 @@ func TestDeliveryStoreLifecycleAndTwoStepPrune(t *testing.T) {
 					cols: []string{"id"},
 					data: [][]driver.Value{{"del-10"}, {"del-11"}},
 				}, nil
+			case strings.Contains(query, "WHERE status = 'dead'"):
+				if !inTx {
+					t.Fatal("expected ReplayDeadByEndpoint SELECT to run inside tx")
+				}
+				return &mockRows{
+					cols: []string{"id"},
+					data: [][]driver.Value{{"del-20"}},
+				}, nil
 			case strings.Contains(query, "FOR UPDATE SKIP LOCKED"):
 				if !inTx {
 					t.Fatal("expected ClaimBatch SELECT to run inside tx")
@@ -727,10 +735,10 @@ func TestDeliveryStoreLifecycleAndTwoStepPrune(t *testing.T) {
 		if strings.Contains(q.query, "DELETE FROM `webhook_deliveries` WHERE id IN (?, ?)") {
 			sawDeleteDeliveries = true
 		}
-		if strings.Contains(q.query, "LIMIT 18446744073709551615 OFFSET ?") && len(q.args) == 1 && q.args[0].Value == int64(5) {
+		if strings.Contains(q.query, "LIMIT ? OFFSET ?") && len(q.args) == 2 && q.args[0].Value == int64(core.DefaultListDeliveriesLimit) && q.args[1].Value == int64(5) {
 			sawOffsetOnlyLimitSQL = true
 		}
-		if strings.Contains(q.query, "SET status = 'pending'") && strings.Contains(q.query, "ORDER BY created_at ASC, id ASC") {
+		if strings.Contains(q.query, "WHERE status = 'dead'") && strings.Contains(q.query, "ORDER BY created_at ASC, id ASC") && strings.Contains(q.query, "FOR UPDATE SKIP LOCKED") {
 			if strings.Contains(q.query, "LIMIT ?") {
 				sawReplayLimitSQL++
 			} else {
@@ -743,7 +751,7 @@ func TestDeliveryStoreLifecycleAndTwoStepPrune(t *testing.T) {
 			sawClaimUpdate, sawDeferredSQL, sawDeleteAttempts, sawDeleteDeliveries)
 	}
 	if !sawOffsetOnlyLimitSQL {
-		t.Fatal("expected ListDeliveries(Limit:0, Offset:5) to emit LIMIT 18446744073709551615 OFFSET ?")
+		t.Fatal("expected ListDeliveries(Limit:0, Offset:5) to emit the default LIMIT with OFFSET ?")
 	}
 	if sawReplayLimitSQL != 2 || sawReplayUnlimitedSQL != 2 {
 		t.Fatalf("expected 2 limited and 2 unlimited ReplayDeadByEndpoint queries, got limited=%d unlimited=%d",

@@ -2,8 +2,55 @@ package core
 
 import (
 	"context"
+	"errors"
 	"time"
 )
+
+// ErrLeaseLost is returned by FencedDeliveryStore methods when the delivery is no longer
+// leased by the caller (lease reclaimed, attempt counter changed, or status already transitioned).
+var ErrLeaseLost = errors.New("webhooks: delivery lease lost")
+
+// FencedDeliveryStore is an optional DeliveryStore extension whose transitions are fenced on
+// the claimed attempt counter (as returned by ClaimBatch) in addition to locked_by.
+// They return ErrLeaseLost when no row matched, so a worker whose lease was reclaimed by
+// another worker cannot overwrite the new owner's state.
+type FencedDeliveryStore interface {
+	MarkDeliveredFenced(ctx context.Context, id, workerID string, attempts int, deliveredAt time.Time) error
+	MarkRetryFenced(ctx context.Context, id, workerID string, attempts int, errMsg string, nextAvailableAt time.Time) error
+	RescheduleDeferredFenced(ctx context.Context, id, workerID string, attempts int, reason string, nextAvailableAt time.Time) error
+	MarkDeadFenced(ctx context.Context, id, workerID string, attempts int, errMsg string) error
+}
+
+// EndpointFailureResetter is an optional EndpointStore extension for non-probe successes.
+// ResetEndpointFailures zeroes consecutive_failures only while the circuit is closed; it never
+// closes an open or half_open circuit (only RecordEndpointSuccess, called by a half-open probe, does).
+type EndpointFailureResetter interface {
+	ResetEndpointFailures(ctx context.Context, id string, now time.Time) error
+}
+
+// HalfOpenProbeReleaser is an optional EndpointStore extension. ReleaseHalfOpenProbe returns a
+// half_open circuit to open with circuit_open_until = now so the next delivery can immediately
+// re-acquire the probe. The dispatcher calls it when a probe was acquired but no HTTP attempt
+// was made (shutdown, expired lease); otherwise the endpoint stays stranded in half_open until
+// the probe lease expires. It is a no-op unless the circuit is half_open.
+type HalfOpenProbeReleaser interface {
+	ReleaseHalfOpenProbe(ctx context.Context, id string, now time.Time) error
+}
+
+// ListDeliveries limits: DefaultListDeliveriesLimit applies when DeliveryFilter.Limit <= 0
+// and MaxListDeliveriesLimit caps larger requests.
+const (
+	DefaultListDeliveriesLimit = 1000
+	MaxListDeliveriesLimit     = 10000
+)
+
+// ClampDeliveryLimit normalizes a requested ListDeliveries limit.
+func ClampDeliveryLimit(limit int) int {
+	if limit <= 0 {
+		return DefaultListDeliveriesLimit
+	}
+	return min(limit, MaxListDeliveriesLimit)
+}
 
 // EndpointStore manages outbound webhook endpoints and their circuit-breaker state.
 type EndpointStore interface {

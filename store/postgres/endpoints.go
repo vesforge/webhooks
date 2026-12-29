@@ -22,11 +22,8 @@ type EndpointStore struct {
 // CreateEndpoint persists a new webhook endpoint, returning core.ErrEndpointAlreadyExists
 // if an endpoint with the same ID already exists.
 func (e *EndpointStore) CreateEndpoint(ctx context.Context, ep core.Endpoint) error {
-	if ep.ID == "" {
-		return core.ErrEmptyEndpointID
-	}
-	if ep.URL == "" {
-		return core.ErrEmptyURL
+	if err := core.ValidateEndpoint(ep); err != nil {
+		return err
 	}
 
 	status := ep.Status
@@ -270,11 +267,8 @@ func (e *EndpointStore) RecordEndpointSuccess(ctx context.Context, id string, no
 
 // UpdateEndpoint updates mutable configuration fields (URL, EventTypes, Metadata, UpdatedAt) of an existing endpoint.
 func (e *EndpointStore) UpdateEndpoint(ctx context.Context, ep core.Endpoint) error {
-	if ep.ID == "" {
-		return core.ErrEmptyEndpointID
-	}
-	if ep.URL == "" {
-		return core.ErrEmptyURL
+	if err := core.ValidateEndpoint(ep); err != nil {
+		return err
 	}
 	updatedAt := ep.UpdatedAt.UTC()
 	if ep.UpdatedAt.IsZero() {

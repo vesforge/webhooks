@@ -234,9 +234,25 @@ func WithJitterFraction(frac float64) DispatcherOption {
 
 // WithHTTPClient overrides the HTTP client used by Dispatcher.
 // ValidateTargetURL still runs on every delivery before invoking the client.
+//
+// WARNING: ValidateTargetURL only checks the initial URL. A custom client does not get the
+// SSRF-safe dialer of SafeClient unless you build it yourself, and its redirect policy is your
+// responsibility. The Dispatcher shallow-copies the client and, when CheckRedirect is nil, sets it
+// to return http.ErrUseLastResponse so redirects are never followed (a 3xx is treated as a failure).
+// Prefer SafeClient and pass its options through the Dispatcher instead.
 func WithHTTPClient(client *http.Client) DispatcherOption {
 	return dispatcherOptionFunc(func(c *dispatcherConfig) {
-		c.httpClient = client
+		if client == nil {
+			c.httpClient = nil
+			return
+		}
+		cp := *client
+		if cp.CheckRedirect == nil {
+			cp.CheckRedirect = func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			}
+		}
+		c.httpClient = &cp
 	})
 }
 
@@ -471,6 +487,16 @@ func NewDispatcher(store core.Store, opts ...DispatcherOption) (*Dispatcher, err
 		cfg.httpClient = SafeClient(clientOpts...)
 	}
 
+	// The lease must outlive one HTTP attempt plus the post-attempt store writes, otherwise
+	// healthy in-flight deliveries would be reclaimed by other workers.
+	attemptTimeout := cfg.httpClient.Timeout
+	if attemptTimeout <= 0 {
+		attemptTimeout = cfg.requestTimeout
+	}
+	if attemptTimeout > 0 && cfg.leaseDuration <= attemptTimeout {
+		cfg.leaseDuration = attemptTimeout + postHTTPWriteTimeout
+	}
+
 	return &Dispatcher{
 		store:                   store,
 		workerID:                cfg.workerID,
@@ -525,20 +551,43 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 }
 
 // PollOnce claims up to batchSize ready deliveries and executes them with bounded concurrency.
+//
+// Deliveries are claimed in waves of at most concurrency rows and each wave is fully processed
+// before the next is claimed, so a claimed delivery never waits behind more than one
+// request timeout for a worker slot and its lease cannot expire while it is still queued.
 func (d *Dispatcher) PollOnce(ctx context.Context) (int, error) {
-	now := d.clock.Now().UTC()
-	batch, err := d.store.ClaimBatch(ctx, d.workerID, d.batchSize, d.leaseDuration, now)
-	if err != nil {
-		return 0, err
-	}
-	if len(batch) == 0 {
-		return 0, nil
-	}
-
 	workers := d.concurrency
 	if workers <= 0 {
 		workers = defaultConcurrency
 	}
+
+	total := 0
+	for total < d.batchSize {
+		if ctx.Err() != nil && total > 0 {
+			break
+		}
+		wave := min(workers, d.batchSize-total)
+		now := d.clock.Now().UTC()
+		batch, err := d.store.ClaimBatch(ctx, d.workerID, wave, d.leaseDuration, now)
+		if err != nil {
+			if total > 0 {
+				d.reportError(err)
+				return total, nil
+			}
+			return 0, err
+		}
+		if len(batch) == 0 {
+			break
+		}
+		total += d.processBatch(ctx, batch, workers)
+		if len(batch) < wave {
+			break
+		}
+	}
+	return total, nil
+}
+
+func (d *Dispatcher) processBatch(ctx context.Context, batch []core.Delivery, workers int) int {
 	if workers == 1 || len(batch) == 1 {
 		dispatched := 0
 		for i, delivery := range batch {
@@ -549,7 +598,7 @@ func (d *Dispatcher) PollOnce(ctx context.Context) (int, error) {
 			dispatched++
 			d.processDelivery(ctx, delivery)
 		}
-		return dispatched, nil
+		return dispatched
 	}
 
 	sem := make(chan struct{}, min(workers, len(batch)))
@@ -559,13 +608,13 @@ func (d *Dispatcher) PollOnce(ctx context.Context) (int, error) {
 		if ctx.Err() != nil {
 			d.deferUnstarted(ctx, batch[i:])
 			wg.Wait()
-			return dispatched, nil
+			return dispatched
 		}
 		select {
 		case <-ctx.Done():
 			d.deferUnstarted(ctx, batch[i:])
 			wg.Wait()
-			return dispatched, nil
+			return dispatched
 		case sem <- struct{}{}:
 		}
 		dispatched++
@@ -577,7 +626,7 @@ func (d *Dispatcher) PollOnce(ctx context.Context) (int, error) {
 		}(delivery)
 	}
 	wg.Wait()
-	return dispatched, nil
+	return dispatched
 }
 
 func (d *Dispatcher) deferUnstarted(ctx context.Context, deliveries []core.Delivery) {
@@ -588,8 +637,70 @@ func (d *Dispatcher) deferUnstarted(ctx context.Context, deliveries []core.Deliv
 	defer cancel()
 	now := d.clock.Now().UTC()
 	for _, del := range deliveries {
-		d.reportError(d.store.RescheduleDeferred(writeCtx, del.ID, d.workerID, "worker shutting down", now))
+		d.reportError(d.rescheduleDeferred(writeCtx, del, "worker shutting down", now))
 	}
+}
+
+// The helpers below use the attempt-fenced store methods when available and swallow
+// core.ErrLeaseLost: a lost lease means another worker owns the delivery now.
+
+func (d *Dispatcher) markDelivered(ctx context.Context, del core.Delivery, at time.Time) (leaseLost bool, err error) {
+	if fs, ok := d.store.(core.FencedDeliveryStore); ok {
+		err = fs.MarkDeliveredFenced(ctx, del.ID, d.workerID, del.Attempts, at)
+		if errors.Is(err, core.ErrLeaseLost) {
+			return true, nil
+		}
+		return false, err
+	}
+	return false, d.store.MarkDelivered(ctx, del.ID, d.workerID, at)
+}
+
+func (d *Dispatcher) markRetry(ctx context.Context, del core.Delivery, errMsg string, next time.Time) (leaseLost bool, err error) {
+	if fs, ok := d.store.(core.FencedDeliveryStore); ok {
+		err = fs.MarkRetryFenced(ctx, del.ID, d.workerID, del.Attempts, errMsg, next)
+		if errors.Is(err, core.ErrLeaseLost) {
+			return true, nil
+		}
+		return false, err
+	}
+	return false, d.store.MarkRetry(ctx, del.ID, d.workerID, errMsg, next)
+}
+
+func (d *Dispatcher) markDead(ctx context.Context, del core.Delivery, errMsg string) (leaseLost bool, err error) {
+	if fs, ok := d.store.(core.FencedDeliveryStore); ok {
+		err = fs.MarkDeadFenced(ctx, del.ID, d.workerID, del.Attempts, errMsg)
+		if errors.Is(err, core.ErrLeaseLost) {
+			return true, nil
+		}
+		return false, err
+	}
+	return false, d.store.MarkDead(ctx, del.ID, d.workerID, errMsg)
+}
+
+func (d *Dispatcher) rescheduleDeferred(ctx context.Context, del core.Delivery, reason string, next time.Time) error {
+	if fs, ok := d.store.(core.FencedDeliveryStore); ok {
+		err := fs.RescheduleDeferredFenced(ctx, del.ID, d.workerID, del.Attempts, reason, next)
+		if errors.Is(err, core.ErrLeaseLost) {
+			return nil
+		}
+		return err
+	}
+	return d.store.RescheduleDeferred(ctx, del.ID, d.workerID, reason, next)
+}
+
+// recordSuccess updates circuit state after a successful, still-leased delivery.
+// Only a half-open probe may close the circuit; ordinary successes just reset the failure counter.
+func (d *Dispatcher) recordSuccess(ctx context.Context, ep core.Endpoint, isProbe bool, at time.Time) error {
+	if isProbe {
+		return d.store.RecordEndpointSuccess(ctx, ep.ID, at)
+	}
+	if ep.ConsecutiveFailures <= 0 || ep.CircuitState != core.CircuitClosed {
+		return nil
+	}
+	if r, ok := d.store.(core.EndpointFailureResetter); ok {
+		return r.ResetEndpointFailures(ctx, ep.ID, at)
+	}
+	return d.store.RecordEndpointSuccess(ctx, ep.ID, at)
 }
 
 // Replay resets a single dead delivery back to pending.
@@ -663,11 +774,12 @@ func (d *Dispatcher) processDelivery(ctx context.Context, delivery core.Delivery
 	if ctx.Err() != nil {
 		writeCtx, cancel := d.writeContext(ctx)
 		defer cancel()
-		d.reportError(d.store.RescheduleDeferred(writeCtx, delivery.ID, d.workerID, "worker shutting down", d.clock.Now().UTC()))
+		d.reportError(d.rescheduleDeferred(writeCtx, delivery, "worker shutting down", d.clock.Now().UTC()))
 		return
 	}
 	now := d.clock.Now().UTC()
 	if delivery.LockedUntil != nil && !delivery.LockedUntil.After(now) {
+		d.deferExpiredLease(ctx, delivery)
 		return
 	}
 	if delivery.MaxAttempts <= 0 {
@@ -679,17 +791,19 @@ func (d *Dispatcher) processDelivery(ctx context.Context, delivery core.Delivery
 		writeCtx, cancel := d.writeContext(ctx)
 		defer cancel()
 		if errors.Is(err, core.ErrEndpointNotFound) {
-			d.reportError(d.store.MarkDead(writeCtx, delivery.ID, d.workerID, core.SanitizeUTF8(err.Error(), maxStoredTextBytes)))
+			_, markErr := d.markDead(writeCtx, delivery, core.SanitizeUTF8(err.Error(), maxStoredTextBytes))
+			d.reportError(markErr)
 			return
 		}
-		d.reportError(d.store.RescheduleDeferred(writeCtx, delivery.ID, d.workerID, core.SanitizeUTF8(err.Error(), maxStoredTextBytes), now.Add(d.backoffWithJitter(delivery.Attempts))))
+		d.reportError(d.rescheduleDeferred(writeCtx, delivery, core.SanitizeUTF8(err.Error(), maxStoredTextBytes), now.Add(d.backoffWithJitter(delivery.Attempts))))
 		return
 	}
 
 	if ep.Status == core.EndpointDisabled {
 		writeCtx, cancel := d.writeContext(ctx)
 		defer cancel()
-		d.reportError(d.store.MarkDead(writeCtx, delivery.ID, d.workerID, "endpoint disabled"))
+		_, markErr := d.markDead(writeCtx, delivery, "endpoint disabled")
+		d.reportError(markErr)
 		return
 	}
 
@@ -700,7 +814,7 @@ func (d *Dispatcher) processDelivery(ctx context.Context, delivery core.Delivery
 		if ep.CircuitOpenUntil != nil && ep.CircuitOpenUntil.After(now) {
 			writeCtx, cancel := d.writeContext(ctx)
 			defer cancel()
-			d.reportError(d.store.RescheduleDeferred(writeCtx, delivery.ID, d.workerID, "circuit open", ep.CircuitOpenUntil.UTC().Add(d.circuitDeferJitter())))
+			d.reportError(d.rescheduleDeferred(writeCtx, delivery, "circuit open", ep.CircuitOpenUntil.UTC().Add(d.circuitDeferJitter())))
 			return
 		}
 		acquired, probeErr := d.store.TryAcquireHalfOpenProbe(ctx, ep.ID, now, d.leaseDuration)
@@ -708,7 +822,7 @@ func (d *Dispatcher) processDelivery(ctx context.Context, delivery core.Delivery
 			d.reportError(probeErr)
 			writeCtx, cancel := d.writeContext(ctx)
 			defer cancel()
-			d.reportError(d.store.RescheduleDeferred(writeCtx, delivery.ID, d.workerID, "circuit half-open probe in progress", now.Add(d.leaseDuration).Add(d.circuitDeferJitter())))
+			d.reportError(d.rescheduleDeferred(writeCtx, delivery, "circuit half-open probe in progress", now.Add(d.leaseDuration).Add(d.circuitDeferJitter())))
 			return
 		}
 		isHalfOpenProbe = true
@@ -717,7 +831,7 @@ func (d *Dispatcher) processDelivery(ctx context.Context, delivery core.Delivery
 		if ep.CircuitOpenUntil != nil && ep.CircuitOpenUntil.After(now) {
 			writeCtx, cancel := d.writeContext(ctx)
 			defer cancel()
-			d.reportError(d.store.RescheduleDeferred(writeCtx, delivery.ID, d.workerID, "circuit half-open probe in progress", ep.CircuitOpenUntil.UTC().Add(d.circuitDeferJitter())))
+			d.reportError(d.rescheduleDeferred(writeCtx, delivery, "circuit half-open probe in progress", ep.CircuitOpenUntil.UTC().Add(d.circuitDeferJitter())))
 			return
 		}
 		acquired, probeErr := d.store.TryAcquireHalfOpenProbe(ctx, ep.ID, now, d.leaseDuration)
@@ -725,7 +839,7 @@ func (d *Dispatcher) processDelivery(ctx context.Context, delivery core.Delivery
 			d.reportError(probeErr)
 			writeCtx, cancel := d.writeContext(ctx)
 			defer cancel()
-			d.reportError(d.store.RescheduleDeferred(writeCtx, delivery.ID, d.workerID, "circuit half-open probe in progress", now.Add(d.leaseDuration).Add(d.circuitDeferJitter())))
+			d.reportError(d.rescheduleDeferred(writeCtx, delivery, "circuit half-open probe in progress", now.Add(d.leaseDuration).Add(d.circuitDeferJitter())))
 			return
 		}
 		isHalfOpenProbe = true
@@ -735,10 +849,13 @@ func (d *Dispatcher) processDelivery(ctx context.Context, delivery core.Delivery
 	if ctx.Err() != nil {
 		writeCtx, cancel := d.writeContext(ctx)
 		defer cancel()
-		d.reportError(d.store.RescheduleDeferred(writeCtx, delivery.ID, d.workerID, "worker shutting down", d.clock.Now().UTC()))
+		d.reportError(d.rescheduleDeferred(writeCtx, delivery, "worker shutting down", d.clock.Now().UTC()))
+		d.releaseProbe(writeCtx, ep.ID, isHalfOpenProbe)
 		return
 	}
 	if delivery.LockedUntil != nil && !delivery.LockedUntil.After(d.clock.Now().UTC()) {
+		d.deferExpiredLease(ctx, delivery)
+		d.releaseProbeCtx(ctx, ep.ID, isHalfOpenProbe)
 		return
 	}
 
@@ -748,11 +865,14 @@ func (d *Dispatcher) processDelivery(ctx context.Context, delivery core.Delivery
 	defer cancel()
 
 	if !succeeded && ctx.Err() != nil {
-		d.reportError(d.store.RescheduleDeferred(writeCtx, delivery.ID, d.workerID, "worker shutting down", d.clock.Now().UTC()))
+		d.reportError(d.rescheduleDeferred(writeCtx, delivery, "worker shutting down", d.clock.Now().UTC()))
+		d.releaseProbe(writeCtx, ep.ID, isHalfOpenProbe)
 		return
 	}
 	leaseExpired := delivery.LockedUntil != nil && !delivery.LockedUntil.After(d.clock.Now().UTC())
-	if leaseExpired && !succeeded {
+	_, fenced := d.store.(core.FencedDeliveryStore)
+	if leaseExpired && !succeeded && !fenced {
+		d.releaseProbe(writeCtx, ep.ID, isHalfOpenProbe)
 		return
 	}
 
@@ -776,16 +896,16 @@ func (d *Dispatcher) processDelivery(ctx context.Context, delivery core.Delivery
 
 	if succeeded {
 		doneAt := d.clock.Now().UTC()
-		markErr := d.store.MarkDelivered(writeCtx, delivery.ID, d.workerID, doneAt)
+		leaseLost, markErr := d.markDelivered(writeCtx, delivery, doneAt)
 		d.reportError(markErr)
 		stillLeased := delivery.LockedUntil == nil || delivery.LockedUntil.After(doneAt)
-		if markErr == nil && stillLeased {
+		if markErr == nil && !leaseLost && stillLeased {
 			if isHalfOpenProbe {
 				if doneAt.Before(probeLeaseUntil) {
-					d.reportError(d.store.RecordEndpointSuccess(writeCtx, ep.ID, doneAt))
+					d.reportError(d.recordSuccess(writeCtx, ep, true, doneAt))
 				}
-			} else if ep.ConsecutiveFailures > 0 || ep.CircuitState != core.CircuitClosed {
-				d.reportError(d.store.RecordEndpointSuccess(writeCtx, ep.ID, doneAt))
+			} else {
+				d.reportError(d.recordSuccess(writeCtx, ep, false, doneAt))
 			}
 		}
 		return
@@ -798,17 +918,53 @@ func (d *Dispatcher) processDelivery(ctx context.Context, delivery core.Delivery
 		AutoDisableThreshold: d.autoDisableThreshold,
 		DisableReason:        "consecutive failures threshold exceeded",
 	}
-	_, failErr := d.store.RecordEndpointFailure(writeCtx, ep.ID, policy, failAt)
-	d.reportError(failErr)
 
 	safeErr := core.SanitizeUTF8(errMsg, maxStoredTextBytes)
+	var (
+		leaseLost bool
+		transErr  error
+	)
 	if delivery.Attempts >= delivery.MaxAttempts {
-		d.reportError(d.store.MarkDead(writeCtx, delivery.ID, d.workerID, safeErr))
+		leaseLost, transErr = d.markDead(writeCtx, delivery, safeErr)
+	} else {
+		nextAt := failAt.Add(d.backoffWithJitter(delivery.Attempts))
+		leaseLost, transErr = d.markRetry(writeCtx, delivery, safeErr, nextAt)
+	}
+	d.reportError(transErr)
+	if leaseLost {
 		return
 	}
+	_, failErr := d.store.RecordEndpointFailure(writeCtx, ep.ID, policy, failAt)
+	d.reportError(failErr)
+}
 
-	nextAt := failAt.Add(d.backoffWithJitter(delivery.Attempts))
-	d.reportError(d.store.MarkRetry(writeCtx, delivery.ID, d.workerID, safeErr, nextAt))
+// releaseProbe returns a half-open circuit acquired by this delivery to open when no HTTP
+// attempt will be made, so the endpoint is not stranded until the probe lease expires.
+func (d *Dispatcher) releaseProbe(ctx context.Context, endpointID string, isProbe bool) {
+	if !isProbe {
+		return
+	}
+	if r, ok := d.store.(core.HalfOpenProbeReleaser); ok {
+		d.reportError(r.ReleaseHalfOpenProbe(ctx, endpointID, d.clock.Now().UTC()))
+	}
+}
+
+func (d *Dispatcher) releaseProbeCtx(ctx context.Context, endpointID string, isProbe bool) {
+	if !isProbe {
+		return
+	}
+	writeCtx, cancel := d.writeContext(ctx)
+	defer cancel()
+	d.releaseProbe(writeCtx, endpointID, true)
+}
+
+// deferExpiredLease returns a delivery whose lease lapsed before its HTTP attempt started to
+// pending without consuming an attempt. The fenced store write is a no-op if another worker
+// already reclaimed it.
+func (d *Dispatcher) deferExpiredLease(ctx context.Context, delivery core.Delivery) {
+	writeCtx, cancel := d.writeContext(ctx)
+	defer cancel()
+	d.reportError(d.rescheduleDeferred(writeCtx, delivery, "lease expired before attempt", d.clock.Now().UTC()))
 }
 
 func (d *Dispatcher) executeAttempt(ctx context.Context, ep core.Endpoint, delivery core.Delivery, now time.Time) (statusCode int, respBody, errMsg string, durationMs int64, succeeded bool) {
@@ -820,7 +976,7 @@ func (d *Dispatcher) executeAttempt(ctx context.Context, ep core.Endpoint, deliv
 		ssrfOpts = append(ssrfOpts, WithBlockedCIDRs(d.extraBlocked...))
 	}
 	if err := ValidateTargetURL(ep.URL, ssrfOpts...); err != nil {
-		return 0, "", err.Error(), 0, false
+		return 0, "", redactURLInError(err, ep.URL), 0, false
 	}
 
 	secrets := ActiveSecretsForEndpoint(ep, now)
@@ -831,7 +987,7 @@ func (d *Dispatcher) executeAttempt(ctx context.Context, ep core.Endpoint, deliv
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ep.URL, bytes.NewReader(delivery.Payload))
 	if err != nil {
-		return 0, "", err.Error(), 0, false
+		return 0, "", redactURLInError(err, ep.URL), 0, false
 	}
 
 	for k, v := range delivery.Headers {
@@ -858,10 +1014,15 @@ func (d *Dispatcher) executeAttempt(ctx context.Context, ep core.Endpoint, deliv
 	}
 
 	if err != nil {
-		return statusCode, "", err.Error(), durationMs, false
+		return statusCode, "", redactURLInError(err, ep.URL), durationMs, false
 	}
 
-	bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, d.maxResponseBytes))
+	bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, d.maxResponseBytes+1))
+	// Read one byte past the cap so the body is drained to its limit; keep-alive connections
+	// can then be reused instead of being closed with unread data.
+	if int64(len(bodyBytes)) > d.maxResponseBytes {
+		bodyBytes = bodyBytes[:d.maxResponseBytes]
+	}
 	respBody = string(bodyBytes)
 
 	if statusCode >= 300 && statusCode < 400 {

@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"sort"
 	"sync"
@@ -38,11 +39,8 @@ func NewMemoryStore() *MemoryStore {
 
 // CreateEndpoint persists a new endpoint, returning ErrEndpointAlreadyExists on duplicate IDs.
 func (s *MemoryStore) CreateEndpoint(_ context.Context, ep Endpoint) error {
-	if ep.ID == "" {
-		return ErrEmptyEndpointID
-	}
-	if ep.URL == "" {
-		return ErrEmptyURL
+	if err := ValidateEndpoint(ep); err != nil {
+		return err
 	}
 
 	s.mu.Lock()
@@ -107,11 +105,8 @@ func (s *MemoryStore) ListEndpointsForEvent(_ context.Context, eventType string)
 
 // UpdateEndpoint updates mutable configuration fields (URL, EventTypes, Metadata, UpdatedAt) of an existing endpoint.
 func (s *MemoryStore) UpdateEndpoint(_ context.Context, ep Endpoint) error {
-	if ep.ID == "" {
-		return ErrEmptyEndpointID
-	}
-	if ep.URL == "" {
-		return ErrEmptyURL
+	if err := ValidateEndpoint(ep); err != nil {
+		return err
 	}
 
 	s.mu.Lock()
@@ -221,6 +216,48 @@ func (s *MemoryStore) RecordEndpointSuccess(_ context.Context, id string, now ti
 	return nil
 }
 
+// ResetEndpointFailures zeroes consecutive failures only while the circuit is closed.
+// It never closes an open or half_open circuit.
+func (s *MemoryStore) ResetEndpointFailures(_ context.Context, id string, now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	ep, ok := s.endpoints[id]
+	if !ok {
+		return ErrEndpointNotFound
+	}
+	if ep.CircuitState != CircuitClosed && ep.CircuitState != "" {
+		return nil
+	}
+	if ep.ConsecutiveFailures == 0 {
+		return nil
+	}
+	ep.ConsecutiveFailures = 0
+	ep.UpdatedAt = now.UTC()
+	s.endpoints[id] = ep
+	return nil
+}
+
+// ReleaseHalfOpenProbe returns a half_open circuit to open so the probe can be re-acquired immediately.
+func (s *MemoryStore) ReleaseHalfOpenProbe(_ context.Context, id string, now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	ep, ok := s.endpoints[id]
+	if !ok {
+		return ErrEndpointNotFound
+	}
+	if ep.CircuitState != CircuitHalfOpen {
+		return nil
+	}
+	nowUTC := now.UTC()
+	ep.CircuitState = CircuitOpen
+	ep.CircuitOpenUntil = &nowUTC
+	ep.UpdatedAt = nowUTC
+	s.endpoints[id] = ep
+	return nil
+}
+
 // RecordEndpointFailure atomically increments consecutive failures and applies policy.
 func (s *MemoryStore) RecordEndpointFailure(_ context.Context, id string, policy FailurePolicy, now time.Time) (Endpoint, error) {
 	s.mu.Lock()
@@ -306,11 +343,21 @@ func (s *MemoryStore) InsertDeliveries(_ context.Context, deliveries []Delivery)
 		return nil
 	}
 
+	for _, d := range deliveries {
+		if err := ValidateDelivery(d); err != nil {
+			return err
+		}
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	// Mirror SQL semantics: a duplicate primary key fails the whole batch atomically.
+	prepared := make([]Delivery, 0, len(deliveries))
+	seen := make(map[string]struct{}, len(deliveries))
 	for _, d := range deliveries {
 		stored := cloneDelivery(d)
+		stored.LastError = SanitizeUTF8(stored.LastError, 4096)
 		if stored.ID == "" {
 			stored.ID = GenerateID(stored.CreatedAt)
 		}
@@ -326,9 +373,15 @@ func (s *MemoryStore) InsertDeliveries(_ context.Context, deliveries []Delivery)
 		if stored.AvailableAt.IsZero() {
 			stored.AvailableAt = stored.CreatedAt
 		}
-		if _, exists := s.deliveries[stored.ID]; !exists {
-			s.deliveryOrder = append(s.deliveryOrder, stored.ID)
+		_, dup := seen[stored.ID]
+		if _, exists := s.deliveries[stored.ID]; exists || dup {
+			return fmt.Errorf("%w: duplicate delivery id %q", ErrInvalidDelivery, stored.ID)
 		}
+		seen[stored.ID] = struct{}{}
+		prepared = append(prepared, stored)
+	}
+	for _, stored := range prepared {
+		s.deliveryOrder = append(s.deliveryOrder, stored.ID)
 		s.deliveries[stored.ID] = stored
 	}
 	return nil
@@ -336,8 +389,11 @@ func (s *MemoryStore) InsertDeliveries(_ context.Context, deliveries []Delivery)
 
 // ClaimBatch leases up to limit ready deliveries (pending first, then expired processing leases).
 func (s *MemoryStore) ClaimBatch(_ context.Context, workerID string, limit int, leaseDuration time.Duration, now time.Time) ([]Delivery, error) {
-	if workerID == "" {
-		return nil, ErrEmptyWorkerID
+	if err := ValidateWorkerID(workerID); err != nil {
+		return nil, err
+	}
+	if leaseDuration <= 0 {
+		return nil, ErrInvalidLeaseDuration
 	}
 	if limit <= 0 {
 		return nil, nil
@@ -394,6 +450,13 @@ func (s *MemoryStore) ClaimBatch(_ context.Context, workerID string, limit int, 
 		s.deliveries[d.ID] = d
 		claimed = append(claimed, cloneDelivery(d))
 	}
+	// Match the SQL stores: the claimed set is returned ordered by (available_at, id).
+	sort.Slice(claimed, func(i, j int) bool {
+		if !claimed[i].AvailableAt.Equal(claimed[j].AvailableAt) {
+			return claimed[i].AvailableAt.Before(claimed[j].AvailableAt)
+		}
+		return claimed[i].ID < claimed[j].ID
+	})
 	return claimed, nil
 }
 
@@ -442,7 +505,7 @@ func (s *MemoryStore) MarkRetry(_ context.Context, id, workerID, errMsg string, 
 	d.Status = DeliveryPending
 	d.LockedBy = ""
 	d.LockedUntil = nil
-	d.LastError = errMsg
+	d.LastError = SanitizeUTF8(errMsg, 4096)
 	d.AvailableAt = nextAvailableAt.UTC()
 	s.deliveries[id] = d
 	return nil
@@ -467,7 +530,7 @@ func (s *MemoryStore) RescheduleDeferred(_ context.Context, id, workerID, reason
 	d.Status = DeliveryPending
 	d.LockedBy = ""
 	d.LockedUntil = nil
-	d.LastError = reason
+	d.LastError = SanitizeUTF8(reason, 4096)
 	d.AvailableAt = nextAvailableAt.UTC()
 	if d.Attempts > 0 {
 		d.Attempts--
@@ -495,7 +558,94 @@ func (s *MemoryStore) MarkDead(_ context.Context, id, workerID, errMsg string) e
 	d.Status = DeliveryDead
 	d.LockedBy = ""
 	d.LockedUntil = nil
-	d.LastError = errMsg
+	d.LastError = SanitizeUTF8(errMsg, 4096)
+	s.deliveries[id] = d
+	return nil
+}
+
+// fencedLocked returns the delivery when it is still leased by workerID at the claimed attempt.
+// Callers must hold s.mu.
+func (s *MemoryStore) fencedLocked(id, workerID string, attempts int) (Delivery, error) {
+	if workerID == "" {
+		return Delivery{}, ErrEmptyWorkerID
+	}
+	d, ok := s.deliveries[id]
+	if !ok {
+		return Delivery{}, ErrDeliveryNotFound
+	}
+	if d.Status != DeliveryProcessing || d.LockedBy != workerID || d.Attempts != attempts {
+		return Delivery{}, ErrLeaseLost
+	}
+	return d, nil
+}
+
+// MarkDeliveredFenced is MarkDelivered fenced on the claimed attempt counter.
+func (s *MemoryStore) MarkDeliveredFenced(_ context.Context, id, workerID string, attempts int, deliveredAt time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, err := s.fencedLocked(id, workerID, attempts)
+	if err != nil {
+		return err
+	}
+	ts := deliveredAt.UTC()
+	d.Status = DeliveryDelivered
+	d.LockedBy = ""
+	d.LockedUntil = nil
+	d.LastError = ""
+	d.DeliveredAt = &ts
+	s.deliveries[id] = d
+	return nil
+}
+
+// MarkRetryFenced is MarkRetry fenced on the claimed attempt counter.
+func (s *MemoryStore) MarkRetryFenced(_ context.Context, id, workerID string, attempts int, errMsg string, nextAvailableAt time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, err := s.fencedLocked(id, workerID, attempts)
+	if err != nil {
+		return err
+	}
+	d.Status = DeliveryPending
+	d.LockedBy = ""
+	d.LockedUntil = nil
+	d.LastError = SanitizeUTF8(errMsg, 4096)
+	d.AvailableAt = nextAvailableAt.UTC()
+	s.deliveries[id] = d
+	return nil
+}
+
+// RescheduleDeferredFenced is RescheduleDeferred fenced on the claimed attempt counter.
+func (s *MemoryStore) RescheduleDeferredFenced(_ context.Context, id, workerID string, attempts int, reason string, nextAvailableAt time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, err := s.fencedLocked(id, workerID, attempts)
+	if err != nil {
+		return err
+	}
+	d.Status = DeliveryPending
+	d.LockedBy = ""
+	d.LockedUntil = nil
+	d.LastError = SanitizeUTF8(reason, 4096)
+	d.AvailableAt = nextAvailableAt.UTC()
+	if d.Attempts > 0 {
+		d.Attempts--
+	}
+	s.deliveries[id] = d
+	return nil
+}
+
+// MarkDeadFenced is MarkDead fenced on the claimed attempt counter.
+func (s *MemoryStore) MarkDeadFenced(_ context.Context, id, workerID string, attempts int, errMsg string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, err := s.fencedLocked(id, workerID, attempts)
+	if err != nil {
+		return err
+	}
+	d.Status = DeliveryDead
+	d.LockedBy = ""
+	d.LockedUntil = nil
+	d.LastError = SanitizeUTF8(errMsg, 4096)
 	s.deliveries[id] = d
 	return nil
 }
@@ -616,6 +766,7 @@ func (s *MemoryStore) GetDelivery(_ context.Context, id string) (Delivery, error
 }
 
 // ListDeliveries returns deliveries matching filter ordered by created_at ASC, id ASC.
+// Limit <= 0 defaults to DefaultListDeliveriesLimit; larger values are capped at MaxListDeliveriesLimit.
 func (s *MemoryStore) ListDeliveries(_ context.Context, filter DeliveryFilter) ([]Delivery, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -643,7 +794,7 @@ func (s *MemoryStore) ListDeliveries(_ context.Context, filter DeliveryFilter) (
 		}
 		return matched[i].ID < matched[j].ID
 	})
-	return applyDeliverySliceBounds(matched, filter.Offset, filter.Limit), nil
+	return applyDeliverySliceBounds(matched, filter.Offset, ClampDeliveryLimit(filter.Limit)), nil
 }
 
 // RecordAttempt appends an HTTP delivery attempt entry.
@@ -658,6 +809,15 @@ func (s *MemoryStore) RecordAttempt(_ context.Context, attempt DeliveryAttempt) 
 		attempt.CreatedAt = time.Now().UTC()
 	} else {
 		attempt.CreatedAt = attempt.CreatedAt.UTC()
+	}
+	attempt.ResponseBody = SanitizeUTF8(attempt.ResponseBody, 4096)
+	attempt.ErrorMessage = SanitizeUTF8(attempt.ErrorMessage, 4096)
+	for _, list := range s.attempts {
+		for _, existing := range list {
+			if existing.ID == attempt.ID {
+				return fmt.Errorf("webhooks: duplicate attempt id %q", attempt.ID)
+			}
+		}
 	}
 	s.attempts[attempt.DeliveryID] = append(s.attempts[attempt.DeliveryID], attempt)
 	return nil
@@ -689,6 +849,9 @@ func (s *MemoryStore) ListAttempts(_ context.Context, deliveryID string) ([]Deli
 
 // RecordIfAbsent stores an inbound deduplication marker if absent or expired, returning true if recorded.
 func (s *MemoryStore) RecordIfAbsent(_ context.Context, source, eventID string, receivedAt, expiresAt time.Time) (bool, error) {
+	if err := ValidateInboundKey(source, eventID); err != nil {
+		return false, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -707,6 +870,9 @@ func (s *MemoryStore) RecordIfAbsent(_ context.Context, source, eventID string, 
 
 // DeleteInbound removes an inbound deduplication marker so retries can be processed again.
 func (s *MemoryStore) DeleteInbound(_ context.Context, source, eventID string) error {
+	if err := ValidateInboundKey(source, eventID); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 

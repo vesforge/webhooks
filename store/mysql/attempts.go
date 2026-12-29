@@ -24,9 +24,9 @@ func (a *AttemptStore) RecordAttempt(ctx context.Context, attempt core.DeliveryA
 	}
 	createdAt := attempt.CreatedAt
 	if createdAt.IsZero() {
-		createdAt = time.Now().UTC()
+		createdAt = time.Now().UTC().Truncate(time.Microsecond)
 	} else {
-		createdAt = createdAt.UTC()
+		createdAt = createdAt.UTC().Truncate(time.Microsecond)
 	}
 
 	query := fmt.Sprintf(`

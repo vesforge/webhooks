@@ -1025,26 +1025,25 @@ func TestDispatcher_GracefulShutdownDefersInFlightAndSemaphoreCancel(t *testing.
 		t.Fatalf("PollOnce2 err: %v", pollErr2)
 	}
 	if n2 != 2 {
-		t.Fatalf("PollOnce2 dispatched count = %d, want 2 (not full batch of 4)", n2)
+		t.Fatalf("PollOnce2 dispatched count = %d, want 2 (one concurrency-sized wave)", n2)
 	}
-	// All 4 deliveries (2 in-flight + 2 unstarted) must be deferred back to pending without burning attempts.
-	allPending := 0
-	for range 10 {
-		dels, err := store.ClaimBatch(ctx, "checker", 10, time.Second, clk.Now())
-		if err != nil {
-			t.Fatalf("ClaimBatch: %v", err)
+	// The two in-flight deliveries are deferred back to pending without burning attempts; the
+	// remaining deliveries were never claimed (waves are sized to concurrency) and stay untouched.
+	all, err := store.ListDeliveries(ctx, core.DeliveryFilter{})
+	if err != nil {
+		t.Fatalf("ListDeliveries: %v", err)
+	}
+	deferred := 0
+	for _, del := range all {
+		if del.Status != core.DeliveryPending || del.Attempts != 0 {
+			t.Fatalf("expected pending delivery with 0 attempts, got %+v", del)
 		}
-		for _, del := range dels {
-			if del.Attempts == 1 && del.LastError == "worker shutting down" {
-				allPending++
-			}
-		}
-		if len(dels) == 0 {
-			break
+		if del.LastError == "worker shutting down" {
+			deferred++
 		}
 	}
-	if allPending != 4 {
-		t.Fatalf("expected all 4 deliveries deferred to pending with 0 prior attempts, got %d", allPending)
+	if len(all) != 4 || deferred < 2 {
+		t.Fatalf("expected 4 pending deliveries with >=2 deferred on shutdown, got total=%d deferred=%d", len(all), deferred)
 	}
 }
 
@@ -1250,6 +1249,10 @@ type markDeliveredErrStore struct {
 }
 
 func (s *markDeliveredErrStore) MarkDelivered(context.Context, string, string, time.Time) error {
+	return s.err
+}
+
+func (s *markDeliveredErrStore) MarkDeliveredFenced(context.Context, string, string, int, time.Time) error {
 	return s.err
 }
 
