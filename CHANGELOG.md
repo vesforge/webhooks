@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2027-01-01
+
 ### Changed
 - `laravel`: Fixed `NewVerifyWebhook` / `MustVerifyWebhook` to preserve `Deduplicator` when pre-building `Verifier` and eagerly validate dedup config, `Schema`, and `TablePrefix`; added `ErrSchemaUnsupported` for `Config.Schema` on MySQL/MariaDB, nil `Package`/`Registrar` guards, and panic recovery in `isTransactionHandle`; mapped `core.ErrInvalidInboundEvent` to HTTP 400.
 - `outbound`, `inbound`: Fixed `Dispatcher.PollOnce` cancelled-context busy loop; fenced `ReleaseHalfOpenProbe` and half-open failure recording on `probeLeaseUntil`; fixed `redactURL`/`redactURLInError` for `%q`-escaped `*url.Error` and unparseable URL userinfo; fixed lease margin normalization (`attemptTimeout + 5s`) and `WithHTTPClient` zero-timeout fallback; rejected NUL/invalid UTF-8 inbound dedup keys with HTTP 400; guarded nil `ctx` in `WithVerifiedEvent`.
