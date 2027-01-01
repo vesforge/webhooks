@@ -4,11 +4,14 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 // Column size limits shared by the SQL schemas (migrations/*/0001_init.sql).
 const (
 	MaxIDLength        = 64
+	MaxURLLength       = (1 << 16) - 1
+	MaxSecretLength    = 1 << 12
 	MaxEventTypeLength = 255
 	MaxWorkerIDLength  = 128
 	MaxSourceLength    = 128
@@ -34,10 +37,21 @@ func checkField(sentinel error, name, v string, maxLen int, required bool) error
 	if strings.IndexByte(v, 0) >= 0 {
 		return fmt.Errorf("%w: %s contains NUL byte", sentinel, name)
 	}
+	if !utf8.ValidString(v) {
+		return fmt.Errorf("%w: %s contains invalid UTF-8", sentinel, name)
+	}
 	return nil
 }
 
-// ValidateEndpoint checks identifier/URL/secret fields for NUL bytes and schema length limits.
+// ValidateSecret checks a non-empty signing secret for NUL bytes, UTF-8 validity, and length.
+func ValidateSecret(secret string) error {
+	if secret == "" {
+		return ErrEmptySecret
+	}
+	return checkField(ErrInvalidEndpoint, "secret", secret, MaxSecretLength, true)
+}
+
+// ValidateEndpoint checks identifier/URL/secret fields for NUL bytes, UTF-8 validity, and schema length limits.
 // Empty ID and URL keep returning ErrEmptyEndpointID and ErrEmptyURL.
 func ValidateEndpoint(ep Endpoint) error {
 	if ep.ID == "" {
@@ -49,13 +63,13 @@ func ValidateEndpoint(ep Endpoint) error {
 	if err := checkField(ErrInvalidEndpoint, "id", ep.ID, MaxIDLength, true); err != nil {
 		return err
 	}
-	if err := checkField(ErrInvalidEndpoint, "url", ep.URL, 1<<16, true); err != nil {
+	if err := checkField(ErrInvalidEndpoint, "url", ep.URL, MaxURLLength, true); err != nil {
 		return err
 	}
-	if err := checkField(ErrInvalidEndpoint, "secret", ep.Secret, 1<<12, false); err != nil {
+	if err := checkField(ErrInvalidEndpoint, "secret", ep.Secret, MaxSecretLength, false); err != nil {
 		return err
 	}
-	if err := checkField(ErrInvalidEndpoint, "previous secret", ep.PreviousSecret, 1<<12, false); err != nil {
+	if err := checkField(ErrInvalidEndpoint, "previous secret", ep.PreviousSecret, MaxSecretLength, false); err != nil {
 		return err
 	}
 	for _, et := range ep.EventTypes {
@@ -67,11 +81,14 @@ func ValidateEndpoint(ep Endpoint) error {
 		if strings.IndexByte(k, 0) >= 0 || strings.IndexByte(v, 0) >= 0 {
 			return fmt.Errorf("%w: metadata contains NUL byte", ErrInvalidEndpoint)
 		}
+		if !utf8.ValidString(k) || !utf8.ValidString(v) {
+			return fmt.Errorf("%w: metadata contains invalid UTF-8", ErrInvalidEndpoint)
+		}
 	}
 	return nil
 }
 
-// ValidateDelivery checks identifier fields for presence, NUL bytes and schema length limits.
+// ValidateDelivery checks identifier fields for presence, NUL bytes, UTF-8 validity, and schema length limits.
 // An empty ID is allowed (stores generate one).
 func ValidateDelivery(d Delivery) error {
 	if err := checkField(ErrInvalidDelivery, "id", d.ID, MaxIDLength, false); err != nil {
@@ -90,6 +107,23 @@ func ValidateDelivery(d Delivery) error {
 		if strings.IndexByte(k, 0) >= 0 || strings.IndexByte(v, 0) >= 0 {
 			return fmt.Errorf("%w: header contains NUL byte", ErrInvalidDelivery)
 		}
+		if !utf8.ValidString(k) || !utf8.ValidString(v) {
+			return fmt.Errorf("%w: header contains invalid UTF-8", ErrInvalidDelivery)
+		}
+	}
+	return nil
+}
+
+// ValidateAttempt checks attempt identifier fields for NUL bytes, UTF-8 validity, and schema length limits.
+func ValidateAttempt(a DeliveryAttempt) error {
+	if err := checkField(ErrInvalidDelivery, "attempt id", a.ID, MaxIDLength, false); err != nil {
+		return err
+	}
+	if err := checkField(ErrInvalidDelivery, "delivery id", a.DeliveryID, MaxIDLength, true); err != nil {
+		return err
+	}
+	if err := checkField(ErrInvalidDelivery, "endpoint id", a.EndpointID, MaxIDLength, false); err != nil {
+		return err
 	}
 	return nil
 }

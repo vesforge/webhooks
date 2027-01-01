@@ -170,8 +170,8 @@ func (e *EndpointStore) RotateEndpointSecret(ctx context.Context, id, newSecret 
 	if id == "" {
 		return core.Endpoint{}, core.ErrEmptyEndpointID
 	}
-	if newSecret == "" {
-		return core.Endpoint{}, core.ErrEmptySecret
+	if err := core.ValidateSecret(newSecret); err != nil {
+		return core.Endpoint{}, err
 	}
 	updatedAt := now
 	if updatedAt.IsZero() {
@@ -436,7 +436,11 @@ func (e *EndpointStore) RecordEndpointFailure(ctx context.Context, id string, po
 			return core.Endpoint{}, fmt.Errorf("mysql: lock endpoint for failure: %w", err)
 		}
 
-		tr := policy.Apply(ep, now)
+		tr := policy.Apply(ep, now.UTC().Truncate(time.Microsecond))
+		if tr.Endpoint.CircuitOpenUntil != nil {
+			t := tr.Endpoint.CircuitOpenUntil.UTC().Truncate(time.Microsecond)
+			tr.Endpoint.CircuitOpenUntil = &t
+		}
 		if _, err := exec.ExecContext(ctx, updateQuery,
 			string(tr.Endpoint.Status),
 			tr.Endpoint.ConsecutiveFailures,
@@ -444,7 +448,7 @@ func (e *EndpointStore) RecordEndpointFailure(ctx context.Context, id string, po
 			nullableTime(tr.Endpoint.CircuitOpenUntil),
 			nullableTime(tr.Endpoint.DisabledAt),
 			tr.Endpoint.DisabledReason,
-			tr.Endpoint.UpdatedAt,
+			tr.Endpoint.UpdatedAt.UTC().Truncate(time.Microsecond),
 			id,
 		); err != nil {
 			return core.Endpoint{}, fmt.Errorf("mysql: update endpoint failure: %w", err)
@@ -486,9 +490,12 @@ func (e *EndpointStore) TryAcquireHalfOpenProbe(ctx context.Context, id string, 
 	if id == "" {
 		return false, core.ErrEmptyEndpointID
 	}
+	if probeLease <= 0 {
+		return false, core.ErrInvalidLeaseDuration
+	}
 
 	nowUTC := now.UTC().Truncate(time.Microsecond)
-	leaseUntil := nowUTC.Add(probeLease)
+	leaseUntil := now.UTC().Add(probeLease).Truncate(time.Microsecond)
 	query := fmt.Sprintf(`
 		UPDATE %s
 		SET circuit_state = 'half_open',

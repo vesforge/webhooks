@@ -75,3 +75,45 @@ func TestHMACConfigHeaderNamesAreTrimmed(t *testing.T) {
 		t.Fatalf("ID = %q, want id-1", ev.ID)
 	}
 }
+
+func TestInboundNULKeyReturnsBadRequestAndNilContextSafe(t *testing.T) {
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	clk := fixedClock{now: now}
+	secret := "whsec_stripe_nul_test"
+
+	if _, err := inbound.NewStripe(
+		[]string{secret},
+		inbound.WithIDExtractor(inbound.StripeJSONIDExtractor),
+		inbound.WithDeduplicator(inbound.NewMemoryDeduplicator(), inbound.WithDedupSource("bad\x00src")),
+	); !errors.Is(err, inbound.ErrInvalidWebhookID) {
+		t.Fatalf("NUL dedup source = %v, want ErrInvalidWebhookID", err)
+	}
+
+	v, err := inbound.NewStripe(
+		[]string{secret},
+		inbound.WithClock(clk),
+		inbound.WithIDExtractor(inbound.StripeJSONIDExtractor),
+		inbound.WithDeduplicator(inbound.NewMemoryDeduplicator(inbound.WithMemoryDedupClock(clk))),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	body := []byte(`{"id":"evt\u00001"}`)
+	ts := now.Unix()
+	req := httptest.NewRequest(http.MethodPost, "/stripe", bytes.NewReader(body))
+	req.Header.Set("Stripe-Signature", fmt.Sprintf("t=%d,v1=%s", ts, signStripe(secret, ts, body)))
+
+	rec := httptest.NewRecorder()
+	v.Middleware()(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})).ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("NUL webhook id status = %d, want 400", rec.Code)
+	}
+
+	ctx := inbound.WithVerifiedEvent(nil, inbound.VerifiedEvent{ID: "ev-nil"}) //nolint:staticcheck // intentionally test nil ctx guard
+	if ev, ok := inbound.VerifiedEventFromContext(ctx); !ok || ev.ID != "ev-nil" {
+		t.Fatalf("WithVerifiedEvent(nil) failed: ok=%v ev=%+v", ok, ev)
+	}
+}

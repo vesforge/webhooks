@@ -1091,7 +1091,10 @@ func (c *fakeConn) ExecContext(_ context.Context, query string, args []driver.Na
 	}
 	return driver.RowsAffected(0), nil
 }
-func (c *fakeConn) QueryContext(_ context.Context, _ string, _ []driver.NamedValue) (driver.Rows, error) {
+func (c *fakeConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	if strings.Contains(query, "GET_LOCK") || strings.Contains(query, "RELEASE_LOCK") {
+		return &fakeRows{row: []driver.Value{int64(1)}}, nil
+	}
 	var row []driver.Value
 	if c.drv != nil {
 		c.drv.mu.Lock()

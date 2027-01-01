@@ -811,4 +811,172 @@ func runWebhooksIntegrationSuite(
 			t.Fatalf("Enqueue with nil Payload failed: ids=%v err=%v", ids, err)
 		}
 	})
+
+	t.Run("FencedTransitionsProbesAtomicClaimAndMigrateRerun", func(t *testing.T) {
+		reset(t)
+		now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+
+		// Verify Migrate idempotency and concurrency safety when supported by the store.
+		if migrator, ok := store.(interface{ Migrate(context.Context) error }); ok {
+			var wg sync.WaitGroup
+			migErrs := make(chan error, 4)
+			for range 4 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					if err := migrator.Migrate(ctx); err != nil {
+						migErrs <- err
+					}
+				}()
+			}
+			wg.Wait()
+			close(migErrs)
+			for err := range migErrs {
+				t.Fatalf("concurrent Migrate failed: %v", err)
+			}
+		}
+
+		// Input validation rejects NUL / oversized IDs before hitting SQL.
+		if err := store.CreateEndpoint(ctx, core.Endpoint{ID: "bad\x00id", URL: "https://example.com"}); !errors.Is(err, core.ErrInvalidEndpoint) {
+			t.Fatalf("CreateEndpoint NUL = %v, want ErrInvalidEndpoint", err)
+		}
+		if _, err := store.ClaimBatch(ctx, "w1", 5, 0, now); !errors.Is(err, core.ErrInvalidLeaseDuration) {
+			t.Fatalf("ClaimBatch zero lease = %v, want ErrInvalidLeaseDuration", err)
+		}
+
+		ep := core.Endpoint{
+			ID:           "ep-fenced",
+			URL:          "https://example.com/hook",
+			Secret:       secret,
+			Status:       core.EndpointActive,
+			CircuitState: core.CircuitClosed,
+			CreatedAt:    now,
+			UpdatedAt:    now,
+		}
+		if err := store.CreateEndpoint(ctx, ep); err != nil {
+			t.Fatalf("CreateEndpoint: %v", err)
+		}
+
+		// Seed 1 pending and 1 expired processing delivery to verify pending-first atomic ClaimBatch.
+		expiredAt := now.Add(-10 * time.Second)
+		if err := store.InsertDeliveries(ctx, []core.Delivery{
+			{
+				ID:          "del-expired",
+				EndpointID:  ep.ID,
+				EventType:   "evt.exp",
+				Payload:     []byte(`{}`),
+				Status:      core.DeliveryProcessing,
+				Attempts:    1,
+				MaxAttempts: 5,
+				AvailableAt: now.Add(-20 * time.Second),
+				LockedUntil: &expiredAt,
+				LockedBy:    "old-worker",
+				CreatedAt:   now.Add(-20 * time.Second),
+			},
+			{
+				ID:          "del-pending",
+				EndpointID:  ep.ID,
+				EventType:   "evt.pend",
+				Payload:     []byte(`{}`),
+				Status:      core.DeliveryPending,
+				Attempts:    0,
+				MaxAttempts: 5,
+				AvailableAt: now.Add(-5 * time.Second),
+				CreatedAt:   now.Add(-5 * time.Second),
+			},
+		}); err != nil {
+			t.Fatalf("InsertDeliveries: %v", err)
+		}
+
+		// Limit 1 must pick pending first; next claim picks the expired processing lease.
+		first, err := store.ClaimBatch(ctx, "w1", 1, 30*time.Second, now)
+		if err != nil || len(first) != 1 || first[0].ID != "del-pending" || first[0].Attempts != 1 {
+			t.Fatalf("pending-first ClaimBatch = (%+v, %v), want del-pending attempt 1", first, err)
+		}
+		second, err := store.ClaimBatch(ctx, "w1", 2, 30*time.Second, now)
+		if err != nil || len(second) != 1 || second[0].ID != "del-expired" || second[0].Attempts != 2 {
+			t.Fatalf("expired ClaimBatch = (%+v, %v), want del-expired attempt 2", second, err)
+		}
+
+		// Fenced transitions reject stale worker/attempts with ErrLeaseLost.
+		fs, ok := store.(core.FencedDeliveryStore)
+		if !ok {
+			t.Fatal("store must implement core.FencedDeliveryStore")
+		}
+		reclaimed, err := store.ClaimBatch(ctx, "w2", 5, 30*time.Second, now.Add(time.Minute))
+		if err != nil || len(reclaimed) != 2 {
+			t.Fatalf("reclaim ClaimBatch = (%d, %v), want 2", len(reclaimed), err)
+		}
+		if err := fs.MarkDeliveredFenced(ctx, "del-pending", "w1", 1, now.Add(time.Minute)); !errors.Is(err, core.ErrLeaseLost) {
+			t.Fatalf("stale worker MarkDeliveredFenced = %v, want ErrLeaseLost", err)
+		}
+		if err := fs.MarkRetryFenced(ctx, "del-pending", "w2", 1, "stale", now.Add(2*time.Minute)); !errors.Is(err, core.ErrLeaseLost) {
+			t.Fatalf("stale attempt MarkRetryFenced = %v, want ErrLeaseLost", err)
+		}
+		if err := fs.RescheduleDeferredFenced(ctx, "del-pending", "w2", 2, "defer", now.Add(2*time.Minute)); err != nil {
+			t.Fatalf("owner RescheduleDeferredFenced: %v", err)
+		}
+		if err := fs.MarkDeadFenced(ctx, "del-expired", "w2", 3, "dead"); err != nil {
+			t.Fatalf("owner MarkDeadFenced: %v", err)
+		}
+
+		// ReplayDeadByEndpoint with unlimited limit <= 0 replays the dead delivery.
+		replayed, err := store.ReplayDeadByEndpoint(ctx, "", 0, now.Add(2*time.Minute))
+		if err != nil || replayed != 1 {
+			t.Fatalf("ReplayDeadByEndpoint(all, 0) = (%d, %v), want (1, nil)", replayed, err)
+		}
+
+		// ResetEndpointFailures zeroes failures only while closed.
+		resetter, ok := store.(core.EndpointFailureResetter)
+		if !ok {
+			t.Fatal("store must implement core.EndpointFailureResetter")
+		}
+		if _, err := store.RecordEndpointFailure(ctx, ep.ID, core.FailurePolicy{FailureThreshold: 3, Cooldown: time.Minute}, now); err != nil {
+			t.Fatalf("RecordEndpointFailure 1: %v", err)
+		}
+		if err := resetter.ResetEndpointFailures(ctx, ep.ID, now.Add(time.Second)); err != nil {
+			t.Fatalf("ResetEndpointFailures closed: %v", err)
+		}
+		gotEp, _ := store.GetEndpoint(ctx, ep.ID)
+		if gotEp.ConsecutiveFailures != 0 || gotEp.CircuitState != core.CircuitClosed {
+			t.Fatalf("expected reset closed failures=0, got %+v", gotEp)
+		}
+
+		// Open circuit, verify ResetEndpointFailures does not close it, then verify fenced ReleaseHalfOpenProbe.
+		if _, err := store.RecordEndpointFailure(ctx, ep.ID, core.FailurePolicy{FailureThreshold: 1, Cooldown: 10 * time.Second}, now); err != nil {
+			t.Fatalf("RecordEndpointFailure open: %v", err)
+		}
+		if err := resetter.ResetEndpointFailures(ctx, ep.ID, now.Add(time.Second)); err != nil {
+			t.Fatalf("ResetEndpointFailures open: %v", err)
+		}
+		gotEp, _ = store.GetEndpoint(ctx, ep.ID)
+		if gotEp.CircuitState != core.CircuitOpen || gotEp.ConsecutiveFailures != 1 {
+			t.Fatalf("ResetEndpointFailures must not touch open circuit: %+v", gotEp)
+		}
+
+		probeAt := now.Add(20 * time.Second)
+		probeLease := 30 * time.Second
+		if won, err := store.TryAcquireHalfOpenProbe(ctx, ep.ID, probeAt, probeLease); err != nil || !won {
+			t.Fatalf("TryAcquireHalfOpenProbe = (%v, %v), want (true, nil)", won, err)
+		}
+		releaser, ok := store.(core.HalfOpenProbeReleaser)
+		if !ok {
+			t.Fatal("store must implement core.HalfOpenProbeReleaser")
+		}
+		// Wrong probeLeaseUntil must NOT clobber the active half-open probe.
+		if err := releaser.ReleaseHalfOpenProbe(ctx, ep.ID, probeAt.Add(15*time.Second), probeAt.Add(time.Second)); err != nil {
+			t.Fatalf("ReleaseHalfOpenProbe stale: %v", err)
+		}
+		gotEp, _ = store.GetEndpoint(ctx, ep.ID)
+		if gotEp.CircuitState != core.CircuitHalfOpen {
+			t.Fatalf("stale ReleaseHalfOpenProbe clobbered active probe: %+v", gotEp)
+		}
+		// Matching probeLeaseUntil releases the probe back to open for immediate re-acquire.
+		if err := releaser.ReleaseHalfOpenProbe(ctx, ep.ID, probeAt.Add(probeLease), probeAt.Add(time.Second)); err != nil {
+			t.Fatalf("ReleaseHalfOpenProbe owner: %v", err)
+		}
+		if won, err := store.TryAcquireHalfOpenProbe(ctx, ep.ID, probeAt.Add(time.Second), probeLease); err != nil || !won {
+			t.Fatalf("re-acquire after ReleaseHalfOpenProbe = (%v, %v), want (true, nil)", won, err)
+		}
+	})
 }

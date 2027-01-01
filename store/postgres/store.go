@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io/fs"
 	"strings"
 	"time"
@@ -244,10 +245,29 @@ func (s *Store) PruneInbound(ctx context.Context, expiredBefore time.Time, limit
 }
 
 // Migrate executes the embedded PostgreSQL schema migrations statement-by-statement.
-func (s *Store) Migrate(ctx context.Context) error {
+// A session-level advisory lock serializes concurrent Migrate calls for the same schema and prefix.
+func (s *Store) Migrate(ctx context.Context) (retErr error) {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("postgres: acquire migration connection: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	lockKey := s.migrationLockKey()
+	if _, err := conn.ExecContext(ctx, "SELECT pg_advisory_lock($1)", lockKey); err != nil {
+		return fmt.Errorf("postgres: acquire migration advisory lock: %w", err)
+	}
+	defer func() {
+		unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if _, err := conn.ExecContext(unlockCtx, "SELECT pg_advisory_unlock($1)", lockKey); err != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("postgres: release migration advisory lock: %w", err))
+		}
+	}()
+
 	if s.schema != "" {
 		quotedSchema := quoteIdent(s.schema)
-		if _, err := s.db.ExecContext(ctx, fmt.Sprintf("CREATE SCHEMA IF NOT EXISTS %s", quotedSchema)); err != nil {
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf("CREATE SCHEMA IF NOT EXISTS %s", quotedSchema)); err != nil {
 			return fmt.Errorf("postgres: create schema %s: %w", s.schema, err)
 		}
 	}
@@ -266,12 +286,18 @@ func (s *Store) Migrate(ctx context.Context) error {
 		}
 		sqlText := s.rewriteSQL(string(raw))
 		for _, stmt := range splitStatements(sqlText) {
-			if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+			if _, err := conn.ExecContext(ctx, stmt); err != nil {
 				return fmt.Errorf("postgres: apply migration %s: %w", entry.Name(), err)
 			}
 		}
 	}
 	return nil
+}
+
+func (s *Store) migrationLockKey() int64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte("vesforge/webhooks:" + s.schema + ":" + s.normalizedPrefix()))
+	return int64(h.Sum64())
 }
 
 func (s *Store) txOrDB(ctx context.Context) core.DBTX {
@@ -344,22 +370,27 @@ func rewriteQuotedIndexNames(sqlText, prefix string) string {
 			}
 			end++
 		}
-		b.WriteString(quoteIdent(prefix + sqlText[start:end]))
+		suffix := strings.TrimPrefix(sqlText[start:end], "idx_")
+		b.WriteString(quoteIdent("idx_" + prefix + suffix))
 		i = end
 	}
 	return b.String()
 }
 
 // splitStatements splits SQL text on top-level semicolons while respecting
-// line comments (--), block comments (/* */), single/double-quoted literals,
-// and PostgreSQL dollar-quoted strings ($tag$...$tag$).
+// line comments (--), nested block comments (/* */), single/double-quoted literals,
+// and PostgreSQL dollar-quoted strings ($tag$...$tag$). Comment-only fragments are skipped.
 func splitStatements(sqlText string) []string {
 	var (
-		out   []string
-		start int
-		n     = len(sqlText)
+		out     []string
+		start   int
+		hasCode bool
+		n       = len(sqlText)
 	)
 	flush := func(end int) {
+		if !hasCode {
+			return
+		}
 		trimmed := strings.TrimSpace(sqlText[start:end])
 		if trimmed != "" {
 			out = append(out, trimmed)
@@ -368,6 +399,10 @@ func splitStatements(sqlText string) []string {
 
 	for i := 0; i < n; {
 		ch := sqlText[i]
+		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+			i++
+			continue
+		}
 		// Line comment: -- ...\n
 		if ch == '-' && i+1 < n && sqlText[i+1] == '-' {
 			i += 2
@@ -376,19 +411,33 @@ func splitStatements(sqlText string) []string {
 			}
 			continue
 		}
-		// Block comment: /* ... */
+		// Block comment: /* ... */ (supports PostgreSQL nesting)
 		if ch == '/' && i+1 < n && sqlText[i+1] == '*' {
+			depth := 1
 			i += 2
-			for i+1 < n && (sqlText[i] != '*' || sqlText[i+1] != '/') {
+			for i < n && depth > 0 {
+				if sqlText[i] == '/' && i+1 < n && sqlText[i+1] == '*' {
+					depth++
+					i += 2
+					continue
+				}
+				if sqlText[i] == '*' && i+1 < n && sqlText[i+1] == '/' {
+					depth--
+					i += 2
+					continue
+				}
 				i++
-			}
-			if i+1 < n {
-				i += 2
-			} else {
-				i = n
 			}
 			continue
 		}
+		if ch == ';' {
+			flush(i)
+			i++
+			start = i
+			hasCode = false
+			continue
+		}
+		hasCode = true
 		// Single-quoted literal ('...' with '' escape)
 		if ch == '\'' {
 			i++
@@ -432,12 +481,6 @@ func splitStatements(sqlText string) []string {
 				i = n
 				continue
 			}
-		}
-		if ch == ';' {
-			flush(i)
-			i++
-			start = i
-			continue
 		}
 		i++
 	}

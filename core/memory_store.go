@@ -9,7 +9,12 @@ import (
 	"time"
 )
 
-var _ Store = (*MemoryStore)(nil)
+var (
+	_ Store                   = (*MemoryStore)(nil)
+	_ FencedDeliveryStore     = (*MemoryStore)(nil)
+	_ EndpointFailureResetter = (*MemoryStore)(nil)
+	_ HalfOpenProbeReleaser   = (*MemoryStore)(nil)
+)
 
 type inboundKey struct {
 	source  string
@@ -51,6 +56,7 @@ func (s *MemoryStore) CreateEndpoint(_ context.Context, ep Endpoint) error {
 	}
 
 	stored := cloneEndpoint(ep)
+	stored.DisabledReason = SanitizeUTF8(stored.DisabledReason, 4096)
 	if stored.Status == "" {
 		stored.Status = EndpointActive
 	}
@@ -134,8 +140,8 @@ func (s *MemoryStore) RotateEndpointSecret(_ context.Context, id, newSecret stri
 	if id == "" {
 		return Endpoint{}, ErrEmptyEndpointID
 	}
-	if newSecret == "" {
-		return Endpoint{}, ErrEmptySecret
+	if err := ValidateSecret(newSecret); err != nil {
+		return Endpoint{}, err
 	}
 
 	s.mu.Lock()
@@ -201,6 +207,9 @@ func (s *MemoryStore) ListEndpoints(_ context.Context, filter EndpointFilter) ([
 
 // RecordEndpointSuccess resets consecutive failures and closes the circuit breaker.
 func (s *MemoryStore) RecordEndpointSuccess(_ context.Context, id string, now time.Time) error {
+	if id == "" {
+		return ErrEmptyEndpointID
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -219,12 +228,15 @@ func (s *MemoryStore) RecordEndpointSuccess(_ context.Context, id string, now ti
 // ResetEndpointFailures zeroes consecutive failures only while the circuit is closed.
 // It never closes an open or half_open circuit.
 func (s *MemoryStore) ResetEndpointFailures(_ context.Context, id string, now time.Time) error {
+	if id == "" {
+		return ErrEmptyEndpointID
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	ep, ok := s.endpoints[id]
 	if !ok {
-		return ErrEndpointNotFound
+		return nil
 	}
 	if ep.CircuitState != CircuitClosed && ep.CircuitState != "" {
 		return nil
@@ -238,16 +250,26 @@ func (s *MemoryStore) ResetEndpointFailures(_ context.Context, id string, now ti
 	return nil
 }
 
-// ReleaseHalfOpenProbe returns a half_open circuit to open so the probe can be re-acquired immediately.
-func (s *MemoryStore) ReleaseHalfOpenProbe(_ context.Context, id string, now time.Time) error {
+// ReleaseHalfOpenProbe returns a half_open circuit to open so the probe can be re-acquired
+// immediately, fenced on probeLeaseUntil.
+func (s *MemoryStore) ReleaseHalfOpenProbe(_ context.Context, id string, probeLeaseUntil, now time.Time) error {
+	if id == "" {
+		return ErrEmptyEndpointID
+	}
+	if probeLeaseUntil.IsZero() {
+		return nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	ep, ok := s.endpoints[id]
 	if !ok {
-		return ErrEndpointNotFound
+		return nil
 	}
-	if ep.CircuitState != CircuitHalfOpen {
+	if ep.CircuitState != CircuitHalfOpen || ep.CircuitOpenUntil == nil {
+		return nil
+	}
+	if !ep.CircuitOpenUntil.UTC().Truncate(time.Microsecond).Equal(probeLeaseUntil.UTC().Truncate(time.Microsecond)) {
 		return nil
 	}
 	nowUTC := now.UTC()
@@ -260,6 +282,10 @@ func (s *MemoryStore) ReleaseHalfOpenProbe(_ context.Context, id string, now tim
 
 // RecordEndpointFailure atomically increments consecutive failures and applies policy.
 func (s *MemoryStore) RecordEndpointFailure(_ context.Context, id string, policy FailurePolicy, now time.Time) (Endpoint, error) {
+	if id == "" {
+		return Endpoint{}, ErrEmptyEndpointID
+	}
+	policy.DisableReason = SanitizeUTF8(policy.DisableReason, 4096)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -276,6 +302,12 @@ func (s *MemoryStore) RecordEndpointFailure(_ context.Context, id string, policy
 // TryAcquireHalfOpenProbe atomically transitions an active open circuit whose cooldown has elapsed,
 // or an expired half_open probe lease, to half_open with a fresh probeLease.
 func (s *MemoryStore) TryAcquireHalfOpenProbe(_ context.Context, id string, now time.Time, probeLease time.Duration) (bool, error) {
+	if id == "" {
+		return false, ErrEmptyEndpointID
+	}
+	if probeLease <= 0 {
+		return false, ErrInvalidLeaseDuration
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -301,6 +333,9 @@ func (s *MemoryStore) TryAcquireHalfOpenProbe(_ context.Context, id string, now 
 
 // EnableEndpoint activates an endpoint and resets its failure counter and circuit state.
 func (s *MemoryStore) EnableEndpoint(_ context.Context, id string, now time.Time) error {
+	if id == "" {
+		return ErrEmptyEndpointID
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -321,6 +356,9 @@ func (s *MemoryStore) EnableEndpoint(_ context.Context, id string, now time.Time
 
 // DisableEndpoint disables an endpoint with an administrative reason.
 func (s *MemoryStore) DisableEndpoint(_ context.Context, id, reason string, now time.Time) error {
+	if id == "" {
+		return ErrEmptyEndpointID
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -331,7 +369,7 @@ func (s *MemoryStore) DisableEndpoint(_ context.Context, id, reason string, now 
 	nowUTC := now.UTC()
 	ep.Status = EndpointDisabled
 	ep.DisabledAt = &nowUTC
-	ep.DisabledReason = reason
+	ep.DisabledReason = SanitizeUTF8(reason, 4096)
 	ep.UpdatedAt = nowUTC
 	s.endpoints[id] = ep
 	return nil
@@ -570,10 +608,7 @@ func (s *MemoryStore) fencedLocked(id, workerID string, attempts int) (Delivery,
 		return Delivery{}, ErrEmptyWorkerID
 	}
 	d, ok := s.deliveries[id]
-	if !ok {
-		return Delivery{}, ErrDeliveryNotFound
-	}
-	if d.Status != DeliveryProcessing || d.LockedBy != workerID || d.Attempts != attempts {
+	if !ok || d.Status != DeliveryProcessing || d.LockedBy != workerID || d.Attempts != attempts {
 		return Delivery{}, ErrLeaseLost
 	}
 	return d, nil
@@ -799,6 +834,9 @@ func (s *MemoryStore) ListDeliveries(_ context.Context, filter DeliveryFilter) (
 
 // RecordAttempt appends an HTTP delivery attempt entry.
 func (s *MemoryStore) RecordAttempt(_ context.Context, attempt DeliveryAttempt) error {
+	if err := ValidateAttempt(attempt); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 

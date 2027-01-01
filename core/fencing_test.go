@@ -36,6 +36,9 @@ func TestMemoryStoreFencedTransitions(t *testing.T) {
 	if err := s.MarkDeliveredFenced(ctx, "d1", "w1", 1, now); !errors.Is(err, ErrLeaseLost) {
 		t.Fatalf("stale worker MarkDeliveredFenced = %v, want ErrLeaseLost", err)
 	}
+	if err := s.MarkDeliveredFenced(ctx, "missing", "w1", 1, now); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("missing delivery MarkDeliveredFenced = %v, want ErrLeaseLost", err)
+	}
 	// Same worker id but stale attempt counter must also be fenced.
 	if err := s.MarkRetryFenced(ctx, "d1", "w2", 1, "x", now); !errors.Is(err, ErrLeaseLost) {
 		t.Fatalf("stale attempts MarkRetryFenced = %v, want ErrLeaseLost", err)

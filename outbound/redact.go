@@ -3,6 +3,7 @@ package outbound
 import (
 	"errors"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -11,10 +12,7 @@ import (
 func redactURL(rawURL string) string {
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		if i := strings.IndexAny(rawURL, "?#"); i >= 0 {
-			return rawURL[:i] + "?[REDACTED]"
-		}
-		return rawURL
+		return redactUnparseableURL(rawURL)
 	}
 	u.User = nil
 	if u.RawQuery != "" || u.ForceQuery {
@@ -25,20 +23,51 @@ func redactURL(rawURL string) string {
 	return u.String()
 }
 
-// redactURLInError renders err with every occurrence of the endpoint URL (including inside
-// *url.Error) replaced by its redacted form.
+func redactUnparseableURL(rawURL string) string {
+	s := rawURL
+	suffix := ""
+	if i := strings.IndexAny(s, "?#"); i >= 0 {
+		s = s[:i]
+		suffix = "?[REDACTED]"
+	}
+	if schemeEnd := strings.Index(s, "://"); schemeEnd >= 0 {
+		authorityStart := schemeEnd + 3
+		rest := s[authorityStart:]
+		authority := rest
+		pathPart := ""
+		if pathStart := strings.IndexByte(rest, '/'); pathStart >= 0 {
+			authority = rest[:pathStart]
+			pathPart = rest[pathStart:]
+		}
+		if at := strings.LastIndexByte(authority, '@'); at >= 0 {
+			s = s[:authorityStart] + authority[at+1:] + pathPart
+		}
+	}
+	return s + suffix
+}
+
+// redactURLInError renders err with every occurrence of the endpoint URL (including raw and
+// %q-quoted forms inside *url.Error) replaced by its redacted form.
 func redactURLInError(err error, rawURL string) string {
 	if err == nil {
 		return ""
 	}
-	redacted := redactURL(rawURL)
 	msg := err.Error()
 	var ue *url.Error
-	if errors.As(err, &ue) && ue.URL != "" && ue.URL != rawURL {
-		msg = strings.ReplaceAll(msg, ue.URL, redactURL(ue.URL))
+	if errors.As(err, &ue) && ue.URL != "" {
+		msg = replaceURLVariants(msg, ue.URL, redactURL(ue.URL))
+		if rawURL != "" && rawURL != ue.URL {
+			msg = replaceURLVariants(msg, rawURL, redactURL(rawURL))
+		}
+		return msg
 	}
 	if rawURL != "" {
-		msg = strings.ReplaceAll(msg, rawURL, redacted)
+		msg = replaceURLVariants(msg, rawURL, redactURL(rawURL))
 	}
 	return msg
+}
+
+func replaceURLVariants(msg, rawURL, redacted string) string {
+	msg = strings.ReplaceAll(msg, strconv.Quote(rawURL), strconv.Quote(redacted))
+	return strings.ReplaceAll(msg, rawURL, redacted)
 }

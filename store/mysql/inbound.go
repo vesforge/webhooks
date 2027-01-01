@@ -95,7 +95,7 @@ func (i *InboundStore) PruneInbound(ctx context.Context, expiredBefore time.Time
 		limit = 1000
 	}
 	table := i.store.tableName("webhook_inbound_events")
-	cutoff := expiredBefore.UTC()
+	cutoff := expiredBefore.UTC().Truncate(time.Microsecond)
 	selectQuery := fmt.Sprintf(`
 		SELECT source, event_id
 		FROM %s

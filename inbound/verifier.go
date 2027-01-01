@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/vesforge/webhooks/core"
 )
@@ -241,6 +242,9 @@ func NewVerifier(scheme Scheme, secrets []string, opts ...Option) (*Verifier, er
 		if len(v.dedupSource) > maxDedupSourceLen {
 			return nil, fmt.Errorf("%w: dedup source exceeds %d bytes", ErrInvalidWebhookID, maxDedupSourceLen)
 		}
+		if strings.IndexByte(v.dedupSource, 0) >= 0 || !utf8.ValidString(v.dedupSource) {
+			return nil, fmt.Errorf("%w: dedup source contains NUL or invalid UTF-8", ErrInvalidWebhookID)
+		}
 		if scheme == SchemeStripe && v.idHeader == "" && v.idExtractor == nil {
 			return nil, fmt.Errorf("%w: deduplication for scheme %q requires WithIDHeader or WithIDExtractor", ErrMissingWebhookID, scheme)
 		}
@@ -331,8 +335,14 @@ func (v *Verifier) Verify(ctx context.Context, headers http.Header, body []byte)
 		if len(source) > maxDedupSourceLen {
 			return VerifiedEvent{}, fmt.Errorf("%w: dedup source exceeds %d bytes", ErrInvalidWebhookID, maxDedupSourceLen)
 		}
+		if strings.IndexByte(source, 0) >= 0 || !utf8.ValidString(source) {
+			return VerifiedEvent{}, fmt.Errorf("%w: dedup source contains NUL or invalid UTF-8", ErrInvalidWebhookID)
+		}
 		if len(id) > maxDedupEventIDLen {
 			return VerifiedEvent{}, fmt.Errorf("%w: webhook id exceeds %d bytes", ErrInvalidWebhookID, maxDedupEventIDLen)
+		}
+		if strings.IndexByte(id, 0) >= 0 || !utf8.ValidString(id) {
+			return VerifiedEvent{}, fmt.Errorf("%w: webhook id contains NUL or invalid UTF-8", ErrInvalidWebhookID)
 		}
 		ttl := v.dedupTTL
 		if ttl <= 0 {

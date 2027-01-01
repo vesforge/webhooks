@@ -188,14 +188,20 @@ func TestMigrateRewritesSchemaAndPrefix(t *testing.T) {
 	if err := store.Migrate(context.Background()); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
-	if len(state.queries) < 2 {
-		t.Fatalf("expected schema + migration queries, got %d", len(state.queries))
+	if len(state.queries) < 4 {
+		t.Fatalf("expected lock + schema + migration + unlock queries, got %d", len(state.queries))
 	}
-	if !strings.Contains(state.queries[0].query, `CREATE SCHEMA IF NOT EXISTS "billing"`) {
-		t.Fatalf("unexpected schema query: %s", state.queries[0].query)
+	if !strings.Contains(state.queries[0].query, "pg_advisory_lock") {
+		t.Fatalf("expected advisory lock as first query: %s", state.queries[0].query)
+	}
+	if !strings.Contains(state.queries[1].query, `CREATE SCHEMA IF NOT EXISTS "billing"`) {
+		t.Fatalf("unexpected schema query: %s", state.queries[1].query)
+	}
+	if !strings.Contains(state.queries[len(state.queries)-1].query, "pg_advisory_unlock") {
+		t.Fatalf("expected advisory unlock as last query: %s", state.queries[len(state.queries)-1].query)
 	}
 	var all strings.Builder
-	for _, q := range state.queries[1:] {
+	for _, q := range state.queries[2 : len(state.queries)-1] {
 		all.WriteString(q.query)
 		all.WriteByte('\n')
 	}
@@ -205,20 +211,20 @@ func TestMigrateRewritesSchemaAndPrefix(t *testing.T) {
 		`"billing"."wh_webhook_deliveries"`,
 		`"billing"."wh_webhook_delivery_attempts"`,
 		`"billing"."wh_webhook_inbound_events"`,
-		`"wh_idx_webhook_endpoints_status"`,
-		`"wh_idx_webhook_deliveries_pending"`,
-		`"wh_idx_webhook_deliveries_processing"`,
-		`"wh_idx_webhook_deliveries_delivered"`,
-		`"wh_idx_webhook_deliveries_endpoint"`,
-		`"wh_idx_webhook_deliveries_status_created"`,
-		`"wh_idx_webhook_delivery_attempts_delivery"`,
-		`"wh_idx_webhook_inbound_events_expires"`,
+		`"idx_wh_webhook_endpoints_status"`,
+		`"idx_wh_webhook_deliveries_pending"`,
+		`"idx_wh_webhook_deliveries_processing"`,
+		`"idx_wh_webhook_deliveries_delivered"`,
+		`"idx_wh_webhook_deliveries_endpoint"`,
+		`"idx_wh_webhook_deliveries_status_created"`,
+		`"idx_wh_webhook_delivery_attempts_delivery"`,
+		`"idx_wh_webhook_inbound_events_expires"`,
 	} {
 		if !strings.Contains(mig, want) {
 			t.Fatalf("expected rewritten migration to contain %q, got:\n%s", want, mig)
 		}
 	}
-	if strings.Contains(mig, `"billing"."wh_idx_`) {
+	if strings.Contains(mig, `"billing"."idx_wh_`) {
 		t.Fatalf("index name must not include schema prefix in postgres:\n%s", mig)
 	}
 }
@@ -227,13 +233,13 @@ func TestSplitStatementsHandlesCommentsStringsAndDollarQuotes(t *testing.T) {
 	input := `
 	-- comment with; semicolon
 	CREATE TABLE "t" (x TEXT DEFAULT 'a;b''c');
-	/* block comment;
-	   still comment */
+	/* outer /* nested; comment */ still comment; */
 	CREATE FUNCTION f() RETURNS void AS $body$
 	BEGIN
 		PERFORM 'x;y';
 	END;
 	$body$ LANGUAGE plpgsql;
+	-- trailing comment-only fragment should be skipped
 	`
 	stmts := splitStatements(input)
 	if len(stmts) != 2 {
@@ -416,9 +422,6 @@ func TestDeliveryStoreLifecycleAndPrune(t *testing.T) {
 	state := &mockDBState{
 		queryFn: func(query string, _ []driver.NamedValue, _ bool) (driver.Rows, error) {
 			if strings.Contains(query, "FOR UPDATE SKIP LOCKED") {
-				if strings.Contains(query, "WHERE status = 'processing'") {
-					return &mockRows{cols: deliveryCols()}, nil
-				}
 				return &mockRows{
 					cols: deliveryCols(),
 					data: [][]driver.Value{
@@ -552,10 +555,7 @@ func TestClaimBatchSortsByAvailableAtAndID(t *testing.T) {
 	leaseEnd := t0.Add(30 * time.Second)
 
 	state := &mockDBState{
-		queryFn: func(query string, _ []driver.NamedValue, _ bool) (driver.Rows, error) {
-			if strings.Contains(query, "WHERE status = 'processing'") {
-				return &mockRows{cols: deliveryCols()}, nil
-			}
+		queryFn: func(_ string, _ []driver.NamedValue, _ bool) (driver.Rows, error) {
 			// Intentionally return rows out of order from UPDATE ... RETURNING.
 			return &mockRows{
 				cols: deliveryCols(),

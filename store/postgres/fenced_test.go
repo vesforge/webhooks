@@ -75,11 +75,16 @@ func TestResetEndpointFailuresOnlyTouchesClosedCircuit(t *testing.T) {
 func TestReleaseHalfOpenProbeOnlyFromHalfOpen(t *testing.T) {
 	state := &mockDBState{}
 	store, _ := New(newMockSQLDB(t, state))
-	if err := store.ReleaseHalfOpenProbe(context.Background(), "ep-1", time.Now()); err != nil {
+	now := time.Date(2026, 12, 28, 12, 0, 0, 123456789, time.UTC)
+	probeUntil := now.Add(30 * time.Second)
+	if err := store.ReleaseHalfOpenProbe(context.Background(), "", probeUntil, now); !errors.Is(err, core.ErrEmptyEndpointID) {
+		t.Fatalf("empty id = %v, want ErrEmptyEndpointID", err)
+	}
+	if err := store.ReleaseHalfOpenProbe(context.Background(), "ep-1", probeUntil, now); err != nil {
 		t.Fatal(err)
 	}
 	q := state.queries[0].query
-	if !strings.Contains(q, "circuit_state = 'open'") || !strings.Contains(q, "WHERE id = $1 AND circuit_state = 'half_open'") {
+	if !strings.Contains(q, "circuit_state = 'open'") || !strings.Contains(q, "WHERE id = $1 AND circuit_state = 'half_open' AND circuit_open_until = $3") {
 		t.Fatalf("unexpected release SQL: %s", q)
 	}
 }
@@ -104,8 +109,13 @@ func TestClaimBatchSingleStatementAndLeaseGuard(t *testing.T) {
 		t.Fatalf("ClaimBatch must claim pending and expired rows in one atomic statement, got %d", len(state.queries))
 	}
 	q := state.queries[0].query
-	if !strings.Contains(q, "status = 'pending'") || !strings.Contains(q, "status = 'processing'") || !strings.Contains(q, "SKIP LOCKED") {
-		t.Fatalf("unexpected claim SQL: %s", q)
+	for _, want := range []string{"pending_batch AS", "expired_batch AS", "UNION ALL", "LIMIT GREATEST", "FOR UPDATE SKIP LOCKED"} {
+		if !strings.Contains(q, want) {
+			t.Fatalf("ClaimBatch SQL missing %q: %s", want, q)
+		}
+	}
+	if strings.Contains(q, "ORDER BY CASE") {
+		t.Fatalf("ClaimBatch must not use OR + ORDER BY CASE that breaks partial indexes: %s", q)
 	}
 }
 
@@ -116,8 +126,25 @@ func TestStoreRejectsNULAndOversizedIdentifiers(t *testing.T) {
 	if err := store.CreateEndpoint(ctx, core.Endpoint{ID: "a\x00b", URL: "https://example.com"}); !errors.Is(err, core.ErrInvalidEndpoint) {
 		t.Fatalf("NUL id = %v", err)
 	}
+	if _, err := store.RotateEndpointSecret(ctx, "ep", "sec\x00ret", time.Time{}, time.Now()); !errors.Is(err, core.ErrInvalidEndpoint) {
+		t.Fatalf("NUL rotate secret = %v", err)
+	}
+	if _, err := store.TryAcquireHalfOpenProbe(ctx, "ep", time.Now(), 0); !errors.Is(err, core.ErrInvalidLeaseDuration) {
+		t.Fatalf("zero probeLease = %v", err)
+	}
+	if err := store.RecordAttempt(ctx, core.DeliveryAttempt{ID: "att\x00", DeliveryID: "d1"}); !errors.Is(err, core.ErrInvalidDelivery) {
+		t.Fatalf("NUL attempt id = %v", err)
+	}
 	if err := store.InsertDeliveries(ctx, []core.Delivery{{EndpointID: "ep", EventType: strings.Repeat("e", 300)}}); !errors.Is(err, core.ErrInvalidDelivery) {
 		t.Fatalf("long event type = %v", err)
+	}
+	big := make([]core.Delivery, insertBatchSize+2)
+	for i := range big {
+		big[i] = core.Delivery{EndpointID: "ep", EventType: "e"}
+	}
+	big[len(big)-1].EventType = ""
+	if err := store.InsertDeliveries(ctx, big); !errors.Is(err, core.ErrInvalidDelivery) {
+		t.Fatalf("big invalid batch = %v", err)
 	}
 	if _, err := store.RecordIfAbsent(ctx, "", "id", time.Now(), time.Now()); !errors.Is(err, core.ErrInvalidInboundEvent) {
 		t.Fatalf("empty source = %v", err)

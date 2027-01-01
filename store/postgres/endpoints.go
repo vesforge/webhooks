@@ -242,6 +242,9 @@ func (e *EndpointStore) ListEndpoints(ctx context.Context, filter core.EndpointF
 
 // RecordEndpointSuccess atomically resets consecutive failures and closes the circuit breaker.
 func (e *EndpointStore) RecordEndpointSuccess(ctx context.Context, id string, now time.Time) error {
+	if id == "" {
+		return core.ErrEmptyEndpointID
+	}
 	query := fmt.Sprintf(`
 		UPDATE %s
 		SET consecutive_failures = 0,
@@ -313,8 +316,8 @@ func (e *EndpointStore) RotateEndpointSecret(ctx context.Context, id, newSecret 
 	if id == "" {
 		return core.Endpoint{}, core.ErrEmptyEndpointID
 	}
-	if newSecret == "" {
-		return core.Endpoint{}, core.ErrEmptySecret
+	if err := core.ValidateSecret(newSecret); err != nil {
+		return core.Endpoint{}, err
 	}
 	updatedAt := now.UTC()
 	if now.IsZero() {
@@ -374,6 +377,9 @@ func (e *EndpointStore) DeleteEndpoint(ctx context.Context, id string) error {
 // in a single UPDATE ... RETURNING statement. A failure in half_open state always
 // re-opens the circuit when policy.FailureThreshold > 0.
 func (e *EndpointStore) RecordEndpointFailure(ctx context.Context, id string, policy core.FailurePolicy, now time.Time) (core.Endpoint, error) {
+	if id == "" {
+		return core.Endpoint{}, core.ErrEmptyEndpointID
+	}
 	nowUTC := now.UTC()
 	openUntil := nowUTC.Add(policy.Cooldown)
 	safeReason := core.SanitizeUTF8(policy.DisableReason, 4096)
@@ -423,8 +429,14 @@ func (e *EndpointStore) RecordEndpointFailure(ctx context.Context, id string, po
 // TryAcquireHalfOpenProbe atomically transitions an active open circuit (or an expired half_open
 // probe lease) to half_open, returning true only for the single worker that wins the probe lease.
 func (e *EndpointStore) TryAcquireHalfOpenProbe(ctx context.Context, id string, now time.Time, probeLease time.Duration) (bool, error) {
-	nowUTC := now.UTC()
-	probeUntil := nowUTC.Add(probeLease)
+	if id == "" {
+		return false, core.ErrEmptyEndpointID
+	}
+	if probeLease <= 0 {
+		return false, core.ErrInvalidLeaseDuration
+	}
+	nowUTC := now.UTC().Truncate(time.Microsecond)
+	probeUntil := now.UTC().Add(probeLease).Truncate(time.Microsecond)
 
 	query := fmt.Sprintf(`
 		UPDATE %s
@@ -450,6 +462,9 @@ func (e *EndpointStore) TryAcquireHalfOpenProbe(ctx context.Context, id string, 
 
 // EnableEndpoint activates an endpoint and resets its failure counter and circuit state.
 func (e *EndpointStore) EnableEndpoint(ctx context.Context, id string, now time.Time) error {
+	if id == "" {
+		return core.ErrEmptyEndpointID
+	}
 	query := fmt.Sprintf(`
 		UPDATE %s
 		SET status = 'active',
@@ -478,6 +493,9 @@ func (e *EndpointStore) EnableEndpoint(ctx context.Context, id string, now time.
 
 // DisableEndpoint disables an endpoint with an administrative reason.
 func (e *EndpointStore) DisableEndpoint(ctx context.Context, id, reason string, now time.Time) error {
+	if id == "" {
+		return core.ErrEmptyEndpointID
+	}
 	nowUTC := now.UTC()
 	safeReason := core.SanitizeUTF8(reason, 4096)
 

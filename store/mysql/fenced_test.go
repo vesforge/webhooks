@@ -76,12 +76,16 @@ func TestResetEndpointFailuresAndReleaseProbeMySQL(t *testing.T) {
 		t.Fatalf("empty id = %v", err)
 	}
 
-	if err := store.ReleaseHalfOpenProbe(ctx, "ep-1", now); err != nil {
+	probeUntil := now.Add(30 * time.Second)
+	if err := store.ReleaseHalfOpenProbe(ctx, "ep-1", probeUntil, now); err != nil {
 		t.Fatal(err)
 	}
-	rq := state.queries[1].query
-	if !strings.Contains(rq, "circuit_state = 'open'") || !strings.Contains(rq, "circuit_state = 'half_open'") {
-		t.Fatalf("unexpected release SQL: %s", rq)
+	rq := state.queries[1]
+	if !strings.Contains(rq.query, "circuit_state = 'open'") || !strings.Contains(rq.query, "circuit_state = 'half_open' AND circuit_open_until = ?") {
+		t.Fatalf("unexpected release SQL: %s", rq.query)
+	}
+	if fencedTS, ok := rq.args[3].Value.(time.Time); !ok || fencedTS.Nanosecond()%1000 != 0 {
+		t.Fatalf("expected microsecond-truncated probeLeaseUntil fence arg, got %v", rq.args[3].Value)
 	}
 }
 
@@ -93,11 +97,28 @@ func TestClaimBatchLeaseGuardAndValidationMySQL(t *testing.T) {
 	if _, err := store.ClaimBatch(ctx, "w", 5, 0, now); !errors.Is(err, core.ErrInvalidLeaseDuration) {
 		t.Fatalf("zero lease = %v", err)
 	}
+	if _, err := store.TryAcquireHalfOpenProbe(ctx, "ep", now, 0); !errors.Is(err, core.ErrInvalidLeaseDuration) {
+		t.Fatalf("zero probeLease = %v", err)
+	}
 	if err := store.CreateEndpoint(ctx, core.Endpoint{ID: "a\x00", URL: "https://example.com"}); !errors.Is(err, core.ErrInvalidEndpoint) {
 		t.Fatalf("NUL id = %v", err)
 	}
+	if _, err := store.RotateEndpointSecret(ctx, "ep", "sec\x00ret", time.Time{}, now); !errors.Is(err, core.ErrInvalidEndpoint) {
+		t.Fatalf("NUL rotate secret = %v", err)
+	}
+	if err := store.RecordAttempt(ctx, core.DeliveryAttempt{ID: "att\x00", DeliveryID: "d1"}); !errors.Is(err, core.ErrInvalidDelivery) {
+		t.Fatalf("NUL attempt id = %v", err)
+	}
 	if err := store.InsertDeliveries(ctx, []core.Delivery{{EventType: "e"}}); !errors.Is(err, core.ErrInvalidDelivery) {
 		t.Fatalf("missing endpoint id = %v", err)
+	}
+	big := make([]core.Delivery, batchChunkSize+2)
+	for i := range big {
+		big[i] = core.Delivery{EndpointID: "ep", EventType: "e"}
+	}
+	big[len(big)-1].EventType = ""
+	if err := store.InsertDeliveries(ctx, big); !errors.Is(err, core.ErrInvalidDelivery) {
+		t.Fatalf("big invalid batch = %v", err)
 	}
 	if len(state.queries) != 0 {
 		t.Fatal("rejected calls must not reach the database")

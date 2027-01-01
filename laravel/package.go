@@ -2,6 +2,7 @@ package webhooks
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/netip"
 	"time"
@@ -103,6 +104,12 @@ func New(cfg Config) *Package {
 
 // Register wires embedded schema migrations and webhooks CLI commands into app.
 func (p *Package) Register(app *laravel.Registrar) error {
+	if p == nil {
+		return errors.New("webhooks/laravel: package is nil")
+	}
+	if app == nil {
+		return errors.New("webhooks/laravel: registrar is nil")
+	}
 	cfg := p.cfg
 	if err := core.ValidateSQLIdentifier(cfg.Schema); err != nil {
 		return err
@@ -128,12 +135,18 @@ func (p *Package) Register(app *laravel.Registrar) error {
 // Store returns a dialect-matched core.Store using the database connection or
 // active transaction carried by ctx.
 func (p *Package) Store(ctx context.Context) (core.Store, error) {
+	if p == nil {
+		return nil, errors.New("webhooks/laravel: package is nil")
+	}
 	return StoresFromContext(ctx, p.cfg)
 }
 
 // Enqueue resolves matching active endpoints and inserts pending webhook
 // deliveries using the database connection or active transaction carried by ctx.
 func (p *Package) Enqueue(ctx context.Context, req outbound.EnqueueRequest) ([]string, error) {
+	if p == nil {
+		return nil, errors.New("webhooks/laravel: package is nil")
+	}
 	st, err := StoresFromContext(ctx, p.cfg)
 	if err != nil {
 		return nil, err

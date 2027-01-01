@@ -158,7 +158,14 @@ func TestNewValidationOptionsAndAccessors(t *testing.T) {
 }
 
 func TestMigrateSplitsStatementsAndAppliesPrefix(t *testing.T) {
-	state := &mockDBState{}
+	state := &mockDBState{
+		queryFn: func(query string, _ []driver.NamedValue, _ bool) (driver.Rows, error) {
+			if strings.Contains(query, "GET_LOCK") || strings.Contains(query, "RELEASE_LOCK") {
+				return &mockRows{cols: []string{"ok"}, data: [][]driver.Value{{int64(1)}}}, nil
+			}
+			return &mockRows{}, nil
+		},
+	}
 	db := newMockSQLDB(t, state)
 	store, err := New(db, WithTablePrefix("wh_"))
 	if err != nil {
@@ -168,8 +175,14 @@ func TestMigrateSplitsStatementsAndAppliesPrefix(t *testing.T) {
 	if err := store.Migrate(context.Background()); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
-	if len(state.queries) != 4 {
-		t.Fatalf("expected 4 DDL statements, got %d", len(state.queries))
+	if len(state.queries) != 6 {
+		t.Fatalf("expected GET_LOCK + 4 DDL + RELEASE_LOCK statements, got %d", len(state.queries))
+	}
+	if !strings.Contains(state.queries[0].query, "GET_LOCK") {
+		t.Fatalf("expected GET_LOCK first, got: %s", state.queries[0].query)
+	}
+	if !strings.Contains(state.queries[len(state.queries)-1].query, "RELEASE_LOCK") {
+		t.Fatalf("expected RELEASE_LOCK last, got: %s", state.queries[len(state.queries)-1].query)
 	}
 
 	wantTables := []string{
@@ -185,13 +198,19 @@ func TestMigrateSplitsStatementsAndAppliesPrefix(t *testing.T) {
 		"`idx_wh_webhook_inbound_events_",
 	}
 	for i := range wantTables {
-		q := state.queries[i].query
+		q := state.queries[i+1].query
 		if !strings.Contains(q, wantTables[i]) {
 			t.Fatalf("statement %d missing %q: %s", i, wantTables[i], q)
 		}
 		if !strings.Contains(q, wantIndexes[i]) {
 			t.Fatalf("statement %d missing %q: %s", i, wantIndexes[i], q)
 		}
+	}
+
+	// Comment-only trailing fragments must not be emitted by splitStatements.
+	stmts := splitStatements("CREATE TABLE a (id INT); -- trailing\n# hash\n/* block */")
+	if len(stmts) != 1 {
+		t.Fatalf("expected 1 statement after skipping trailing comments, got %d: %#v", len(stmts), stmts)
 	}
 }
 

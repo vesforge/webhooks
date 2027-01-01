@@ -13,9 +13,9 @@ jobs:
   test-core:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version: '1.23'
           cache: false
@@ -27,17 +27,17 @@ jobs:
         run: go test -race -count=1 -coverprofile=coverage.out -v ./...
 
       - name: Lint
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
         with:
           version: v2.13.2
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version: '1.27'
           cache: false
 
       - name: Vulnerability Check
-        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
   test-laravel:
     runs-on: ubuntu-latest
@@ -47,9 +47,9 @@ jobs:
     env:
       GOTOOLCHAIN: auto
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version: '1.27'
           cache-dependency-path: laravel/go.sum
@@ -61,7 +61,7 @@ jobs:
         run: go test -race -count=1 -v ./...
 
       - name: Vulnerability Check
-        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
   test-integration:
     runs-on: ubuntu-latest
@@ -98,9 +98,9 @@ jobs:
       POSTGRES_DSN: postgres://postgres:postgres@127.0.0.1:5432/webhooks_test?sslmode=disable
       MYSQL_DSN: root:root@tcp(127.0.0.1:3306)/webhooks_test?parseTime=true&loc=UTC
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version: '1.23'
           cache-dependency-path: integration/go.sum
@@ -112,16 +112,47 @@ jobs:
         run: go test -race -v -count=1 ./...
 
       - name: Lint
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
         with:
           version: v2.13.2
           working-directory: integration
           args: --config=../.golangci.yml
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version: '1.27'
           cache: false
 
       - name: Vulnerability Check
-        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+  test-integration-mariadb:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: integration
+    services:
+      mariadb:
+        image: mariadb:10.11
+        env:
+          MARIADB_ROOT_PASSWORD: root
+          MARIADB_DATABASE: webhooks_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=15
+    env:
+      MYSQL_DSN: root:root@tcp(127.0.0.1:3306)/webhooks_test?parseTime=true&loc=UTC
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.23'
+          cache-dependency-path: integration/go.sum
+
+      - name: Integration Tests (MariaDB 10.11)
+        run: go test -race -v -count=1 -run TestMySQLIntegration ./...

@@ -30,11 +30,11 @@ type EndpointFailureResetter interface {
 
 // HalfOpenProbeReleaser is an optional EndpointStore extension. ReleaseHalfOpenProbe returns a
 // half_open circuit to open with circuit_open_until = now so the next delivery can immediately
-// re-acquire the probe. The dispatcher calls it when a probe was acquired but no HTTP attempt
-// was made (shutdown, expired lease); otherwise the endpoint stays stranded in half_open until
-// the probe lease expires. It is a no-op unless the circuit is half_open.
+// re-acquire the probe. It is fenced on probeLeaseUntil (the circuit_open_until set by
+// TryAcquireHalfOpenProbe) so a stale worker cannot clobber another worker's active probe.
+// It is a no-op unless the circuit is half_open and matches probeLeaseUntil.
 type HalfOpenProbeReleaser interface {
-	ReleaseHalfOpenProbe(ctx context.Context, id string, now time.Time) error
+	ReleaseHalfOpenProbe(ctx context.Context, id string, probeLeaseUntil, now time.Time) error
 }
 
 // ListDeliveries limits: DefaultListDeliveriesLimit applies when DeliveryFilter.Limit <= 0

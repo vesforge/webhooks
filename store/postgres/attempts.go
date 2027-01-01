@@ -19,6 +19,9 @@ type AttemptStore struct {
 // RecordAttempt persists an HTTP delivery attempt entry, sanitizing response and error strings
 // for UTF-8 validity and bounded length.
 func (a *AttemptStore) RecordAttempt(ctx context.Context, attempt core.DeliveryAttempt) error {
+	if err := core.ValidateAttempt(attempt); err != nil {
+		return err
+	}
 	createdAt := attempt.CreatedAt.UTC()
 	if attempt.CreatedAt.IsZero() {
 		createdAt = time.Now().UTC()

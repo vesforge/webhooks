@@ -28,12 +28,13 @@ request body. Their signatures carry **no timestamp**, so the timestamp toleranc
 (`WithTolerance`) cannot apply: a captured request with a valid signature stays valid
 forever and can be replayed by anyone who observes it.
 
-When verifying these providers with `SchemeHMAC` (no `TimestampHeader`):
+When verifying these providers (`SchemeGitHub`, `SchemeShopify`, or body-only `SchemeHMAC` without `TimestampHeader`):
 
-- Always enable deduplication and key it on the provider's unique delivery ID header
-  (`X-GitHub-Delivery`, `X-Shopify-Webhook-Id`) via `IDHeader`/`WithIDHeader`. Replays are then
-  rejected only while the marker is retained, so choose a `DedupTTL` that covers your
-  acceptable replay window; replays after the marker is pruned will be accepted.
+- Always enable deduplication. `SchemeGitHub` and `SchemeShopify` automatically extract the
+  provider's delivery ID header (`X-GitHub-Delivery`, `X-Shopify-Webhook-Id`); for generic
+  `SchemeHMAC`, configure `IDHeader`/`WithIDHeader` or `WithIDExtractor`. Replays are rejected
+  only while the marker is retained, so choose a `DedupTTL` that covers your acceptable replay
+  window; replays after the marker is pruned will be accepted.
 - Make downstream handlers idempotent, and where the provider offers it, check the event's own
   timestamp or payload fields.
 - Serve the endpoint over HTTPS only so signed requests cannot be captured in transit.

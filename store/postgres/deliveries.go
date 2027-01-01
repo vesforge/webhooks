@@ -29,6 +29,12 @@ func (d *DeliveryStore) InsertDeliveries(ctx context.Context, deliveries []core.
 		return nil
 	}
 
+	for _, del := range deliveries {
+		if err := core.ValidateDelivery(del); err != nil {
+			return err
+		}
+	}
+
 	table := d.store.tableName("webhook_deliveries")
 	exec := d.store.txOrDB(ctx)
 	var ownedTx *sql.Tx
@@ -42,11 +48,6 @@ func (d *DeliveryStore) InsertDeliveries(ctx context.Context, deliveries []core.
 		exec = ownedTx
 	}
 	nowFallback := time.Now().UTC()
-	for _, del := range deliveries {
-		if err := core.ValidateDelivery(del); err != nil {
-			return err
-		}
-	}
 
 	for start := 0; start < len(deliveries); start += insertBatchSize {
 		end := min(start+insertBatchSize, len(deliveries))
@@ -155,19 +156,30 @@ func (d *DeliveryStore) ClaimBatch(ctx context.Context, workerID string, limit i
 	leaseEnd := nowUTC.Add(leaseDuration)
 	table := d.store.tableName("webhook_deliveries")
 
-	// A single statement claims pending rows first, then expired processing leases, so the
-	// claim is atomic: no row can be taken by two workers between a pending and an expired pass.
+	// Two ordered partial-index CTEs inside one atomic statement: pending rows use
+	// idx_webhook_deliveries_pending with early LIMIT stop, then remaining capacity claims
+	// expired processing leases via idx_webhook_deliveries_processing.
 	query := fmt.Sprintf(`
-		WITH next_batch AS (
+		WITH pending_batch AS (
 			SELECT id
 			FROM %s
-			WHERE (status = 'pending' AND available_at <= $1)
-			   OR (status = 'processing' AND locked_until <= $1)
-			ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END,
-			         CASE WHEN status = 'pending' THEN available_at ELSE locked_until END ASC,
-			         id ASC
+			WHERE status = 'pending' AND available_at <= $1
+			ORDER BY available_at ASC, id ASC
 			LIMIT $2
 			FOR UPDATE SKIP LOCKED
+		),
+		expired_batch AS (
+			SELECT id
+			FROM %s
+			WHERE status = 'processing' AND locked_until <= $1
+			ORDER BY locked_until ASC, id ASC
+			LIMIT GREATEST($2 - (SELECT COUNT(*) FROM pending_batch), 0)
+			FOR UPDATE SKIP LOCKED
+		),
+		next_batch AS (
+			SELECT id FROM pending_batch
+			UNION ALL
+			SELECT id FROM expired_batch
 		)
 		UPDATE %s AS d
 		SET status = 'processing',
@@ -179,7 +191,7 @@ func (d *DeliveryStore) ClaimBatch(ctx context.Context, workerID string, limit i
 		RETURNING d.id, d.endpoint_id, d.event_type, d.payload, d.headers,
 		          d.status, d.attempts, d.max_attempts, d.available_at,
 		          d.locked_until, d.locked_by, d.last_error, d.created_at, d.delivered_at
-	`, table, table)
+	`, table, table, table)
 
 	deliveries, err := d.claimQuery(ctx, query, nowUTC, limit, workerID, leaseEnd)
 	if err != nil {

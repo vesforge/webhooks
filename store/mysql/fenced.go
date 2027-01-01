@@ -13,6 +13,8 @@ var (
 	_ core.FencedDeliveryStore     = (*Store)(nil)
 	_ core.EndpointFailureResetter = (*EndpointStore)(nil)
 	_ core.EndpointFailureResetter = (*Store)(nil)
+	_ core.HalfOpenProbeReleaser   = (*EndpointStore)(nil)
+	_ core.HalfOpenProbeReleaser   = (*Store)(nil)
 )
 
 // execFenced runs an UPDATE fenced on id, locked_by and attempts and maps zero affected rows
@@ -142,26 +144,30 @@ func (s *Store) MarkDeadFenced(ctx context.Context, id, workerID string, attempt
 	return s.Deliveries().MarkDeadFenced(ctx, id, workerID, attempts, errMsg)
 }
 
-// ReleaseHalfOpenProbe returns a half_open circuit to open so the probe can be re-acquired immediately.
-func (e *EndpointStore) ReleaseHalfOpenProbe(ctx context.Context, id string, now time.Time) error {
+// ReleaseHalfOpenProbe returns a half_open circuit to open so the probe can be re-acquired
+// immediately, fenced on probeLeaseUntil.
+func (e *EndpointStore) ReleaseHalfOpenProbe(ctx context.Context, id string, probeLeaseUntil, now time.Time) error {
 	if id == "" {
 		return core.ErrEmptyEndpointID
+	}
+	if probeLeaseUntil.IsZero() {
+		return nil
 	}
 	query := fmt.Sprintf(`
 		UPDATE %s
 		SET circuit_state = 'open',
 		    circuit_open_until = ?,
 		    updated_at = ?
-		WHERE id = ? AND circuit_state = 'half_open'
+		WHERE id = ? AND circuit_state = 'half_open' AND circuit_open_until = ?
 	`, e.store.tableName("webhook_endpoints"))
 	ts := now.UTC().Truncate(time.Microsecond)
-	if _, err := e.store.txOrDB(ctx).ExecContext(ctx, query, ts, ts, id); err != nil {
+	if _, err := e.store.txOrDB(ctx).ExecContext(ctx, query, ts, ts, id, probeLeaseUntil.UTC().Truncate(time.Microsecond)); err != nil {
 		return fmt.Errorf("mysql: release half-open probe: %w", err)
 	}
 	return nil
 }
 
 // ReleaseHalfOpenProbe implements core.HalfOpenProbeReleaser.
-func (s *Store) ReleaseHalfOpenProbe(ctx context.Context, id string, now time.Time) error {
-	return s.Endpoints().ReleaseHalfOpenProbe(ctx, id, now)
+func (s *Store) ReleaseHalfOpenProbe(ctx context.Context, id string, probeLeaseUntil, now time.Time) error {
+	return s.Endpoints().ReleaseHalfOpenProbe(ctx, id, probeLeaseUntil, now)
 }

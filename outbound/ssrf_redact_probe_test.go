@@ -24,6 +24,30 @@ func TestRedactURLInErrorStripsQueryAndUserinfo(t *testing.T) {
 	if !strings.Contains(msg, "example.com/hook") {
 		t.Fatalf("expected host and path preserved: %s", msg)
 	}
+
+	// %q-escaped characters (\ and ") inside *url.Error must still be redacted.
+	escapedRaw := `https://example.com/hook?k=a\b&q="x"&token=SECRET456`
+	if valErr := ValidateTargetURL(escapedRaw); valErr != nil {
+		t.Fatalf("expected valid target URL, got %v", valErr)
+	}
+	escapedErr := &url.Error{Op: "Post", URL: escapedRaw, Err: errors.New("dial tcp: refused")}
+	escapedMsg := redactURLInError(escapedErr, escapedRaw)
+	if strings.Contains(escapedMsg, "SECRET456") {
+		t.Fatalf("redacted %%q-escaped error leaks query secret: %s", escapedMsg)
+	}
+
+	// Unparseable URL containing userinfo must strip credentials too.
+	malformed := "https://admin:TOPSECRET@example.com/%zz?tok=QSECRET"
+	malformedErr := ValidateTargetURL(malformed)
+	if malformedErr == nil {
+		t.Fatal("expected malformed URL error")
+	}
+	malformedMsg := redactURLInError(malformedErr, malformed)
+	for _, leak := range []string{"admin", "TOPSECRET", "QSECRET"} {
+		if strings.Contains(malformedMsg, leak) {
+			t.Fatalf("redacted malformed URL error leaks %q: %s", leak, malformedMsg)
+		}
+	}
 }
 
 func TestStoredAttemptErrorDoesNotLeakQuery(t *testing.T) {
@@ -60,7 +84,7 @@ func TestSSRFBlocksNewRanges(t *testing.T) {
 	}
 }
 
-func TestHalfOpenProbeReleasedWhenShutdownBeforeAttempt(t *testing.T) {
+func TestHalfOpenProbeReleasedWhenLeaseExpiresAfterAcquisition(t *testing.T) {
 	ctx := context.Background()
 	clk := newFakeClock(time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC))
 	store := core.NewMemoryStore()
@@ -68,19 +92,80 @@ func TestHalfOpenProbeReleasedWhenShutdownBeforeAttempt(t *testing.T) {
 	_ = store.CreateEndpoint(ctx, core.Endpoint{ID: "ep", URL: "https://example.com/h", Secret: "whsec_dGVzdA==", Status: core.EndpointActive,
 		CircuitState: core.CircuitOpen, CircuitOpenUntil: &past, ConsecutiveFailures: 5, CreatedAt: clk.Now(), UpdatedAt: clk.Now()})
 	ids, _ := Enqueue(ctx, store, EnqueueRequest{EndpointID: "ep", EventType: "e", Payload: []byte(`{}`)}, WithClock(clk))
-	d, _ := NewDispatcher(store, WithClock(clk), WithWorkerID("me"), WithConcurrency(1), WithHTTPClient(okTransport()))
-	batch, _ := store.ClaimBatch(ctx, "me", 1, time.Minute, clk.Now())
+	// Claim with a short 20s delivery lease, while dispatcher probe lease is 60s.
+	batch, _ := store.ClaimBatch(ctx, "me", 1, 20*time.Second, clk.Now())
 
-	// Expired lease after probe acquisition: the probe must not stay stranded.
-	clk.Advance(2 * time.Minute)
+	// Advance clock by 25s INSIDE TryAcquireHalfOpenProbe: delivery lease is now expired,
+	// while the freshly acquired 60s probe lease is still active and must be released.
+	hooked := &advanceOnProbeStore{MemoryStore: store, clk: clk, advance: 25 * time.Second}
+	d, _ := NewDispatcher(hooked, WithClock(clk), WithWorkerID("me"), WithConcurrency(1), WithLeaseDuration(time.Minute), WithHTTPClient(okTransport()))
 	d.processDelivery(ctx, batch[0])
+
+	if !hooked.acquired {
+		t.Fatal("expected TryAcquireHalfOpenProbe to be called and succeed")
+	}
+	if !hooked.released {
+		t.Fatal("expected ReleaseHalfOpenProbe to be called after post-acquisition lease expiry")
+	}
 	ep, _ := store.GetEndpoint(ctx, "ep")
-	if ep.CircuitState == core.CircuitHalfOpen {
-		t.Fatalf("half-open probe stranded: %+v", ep)
+	if ep.CircuitState != core.CircuitOpen {
+		t.Fatalf("half-open probe not released back to open: %+v", ep)
 	}
-	if del, _ := store.GetDelivery(ctx, ids[0]); del.Status != core.DeliveryPending {
-		t.Fatalf("delivery should be pending: %+v", del)
+	if del, _ := store.GetDelivery(ctx, ids[0]); del.Status != core.DeliveryPending || del.Attempts != 0 {
+		t.Fatalf("delivery should be pending with refunded attempt: %+v", del)
 	}
+}
+
+func TestStaleHalfOpenProbeCannotClobberActiveProbe(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	clk := newFakeClock(time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC))
+	store := core.NewMemoryStore()
+	past := clk.Now().Add(-time.Second)
+	_ = store.CreateEndpoint(context.Background(), core.Endpoint{ID: "ep", URL: "https://example.com/h", Secret: "whsec_dGVzdA==", Status: core.EndpointActive,
+		CircuitState: core.CircuitOpen, CircuitOpenUntil: &past, ConsecutiveFailures: 5, CreatedAt: clk.Now(), UpdatedAt: clk.Now()})
+	_, _ = Enqueue(context.Background(), store, EnqueueRequest{EndpointID: "ep", EventType: "e", Payload: []byte(`{}`)}, WithClock(clk))
+
+	// Worker A acquires the probe, stalls past its 30s probe lease; Worker B takes over the probe
+	// with a new 30s lease; Worker A then shuts down/fails and must NOT clobber Worker B's probe.
+	var workerBLeaseUntil time.Time
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		clk.Advance(35 * time.Second)
+		ok, err := store.TryAcquireHalfOpenProbe(context.Background(), "ep", clk.Now(), 30*time.Second)
+		if err != nil || !ok {
+			t.Errorf("worker B TryAcquireHalfOpenProbe = (%v, %v), want (true, nil)", ok, err)
+		}
+		workerBLeaseUntil = clk.Now().Add(30 * time.Second)
+		cancel()
+		return nil, context.Canceled
+	})}
+	d, _ := NewDispatcher(store, WithClock(clk), WithWorkerID("worker-a"), WithConcurrency(1), WithLeaseDuration(30*time.Second), WithHTTPClient(client))
+	if _, err := d.PollOnce(ctx); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	ep, _ := store.GetEndpoint(context.Background(), "ep")
+	if ep.CircuitState != core.CircuitHalfOpen || ep.CircuitOpenUntil == nil || !ep.CircuitOpenUntil.Equal(workerBLeaseUntil) {
+		t.Fatalf("worker A clobbered worker B's active probe: got %+v, want half_open until %v", ep, workerBLeaseUntil)
+	}
+}
+
+type advanceOnProbeStore struct {
+	*core.MemoryStore
+	clk      *fakeClock
+	advance  time.Duration
+	acquired bool
+	released bool
+}
+
+func (s *advanceOnProbeStore) TryAcquireHalfOpenProbe(ctx context.Context, id string, now time.Time, lease time.Duration) (bool, error) {
+	ok, err := s.MemoryStore.TryAcquireHalfOpenProbe(ctx, id, now, lease)
+	s.acquired = ok
+	s.clk.Advance(s.advance)
+	return ok, err
+}
+
+func (s *advanceOnProbeStore) ReleaseHalfOpenProbe(ctx context.Context, id string, probeLeaseUntil, now time.Time) error {
+	s.released = true
+	return s.MemoryStore.ReleaseHalfOpenProbe(ctx, id, probeLeaseUntil, now)
 }
 
 func TestHalfOpenProbeReleasedOnCancelledContext(t *testing.T) {

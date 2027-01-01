@@ -485,6 +485,8 @@ func NewDispatcher(store core.Store, opts ...DispatcherOption) (*Dispatcher, err
 			clientOpts = append(clientOpts, WithBlockedCIDRs(cfg.extraBlocked...))
 		}
 		cfg.httpClient = SafeClient(clientOpts...)
+	} else if cfg.httpClient.Timeout <= 0 && cfg.requestTimeout > 0 {
+		cfg.httpClient.Timeout = cfg.requestTimeout
 	}
 
 	// The lease must outlive one HTTP attempt plus the post-attempt store writes, otherwise
@@ -493,7 +495,7 @@ func NewDispatcher(store core.Store, opts ...DispatcherOption) (*Dispatcher, err
 	if attemptTimeout <= 0 {
 		attemptTimeout = cfg.requestTimeout
 	}
-	if attemptTimeout > 0 && cfg.leaseDuration <= attemptTimeout {
+	if attemptTimeout > 0 && cfg.leaseDuration < attemptTimeout+postHTTPWriteTimeout {
 		cfg.leaseDuration = attemptTimeout + postHTTPWriteTimeout
 	}
 
@@ -556,6 +558,9 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 // before the next is claimed, so a claimed delivery never waits behind more than one
 // request timeout for a worker slot and its lease cannot expire while it is still queued.
 func (d *Dispatcher) PollOnce(ctx context.Context) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	workers := d.concurrency
 	if workers <= 0 {
 		workers = defaultConcurrency
@@ -563,7 +568,7 @@ func (d *Dispatcher) PollOnce(ctx context.Context) (int, error) {
 
 	total := 0
 	for total < d.batchSize {
-		if ctx.Err() != nil && total > 0 {
+		if ctx.Err() != nil {
 			break
 		}
 		wave := min(workers, d.batchSize-total)
@@ -579,8 +584,9 @@ func (d *Dispatcher) PollOnce(ctx context.Context) (int, error) {
 		if len(batch) == 0 {
 			break
 		}
-		total += d.processBatch(ctx, batch, workers)
-		if len(batch) < wave {
+		dispatched := d.processBatch(ctx, batch, workers)
+		total += dispatched
+		if dispatched == 0 || len(batch) < wave {
 			break
 		}
 	}
@@ -826,7 +832,7 @@ func (d *Dispatcher) processDelivery(ctx context.Context, delivery core.Delivery
 			return
 		}
 		isHalfOpenProbe = true
-		probeLeaseUntil = now.Add(d.leaseDuration)
+		probeLeaseUntil = now.Add(d.leaseDuration).Truncate(time.Microsecond)
 	case core.CircuitHalfOpen:
 		if ep.CircuitOpenUntil != nil && ep.CircuitOpenUntil.After(now) {
 			writeCtx, cancel := d.writeContext(ctx)
@@ -843,19 +849,19 @@ func (d *Dispatcher) processDelivery(ctx context.Context, delivery core.Delivery
 			return
 		}
 		isHalfOpenProbe = true
-		probeLeaseUntil = now.Add(d.leaseDuration)
+		probeLeaseUntil = now.Add(d.leaseDuration).Truncate(time.Microsecond)
 	}
 
 	if ctx.Err() != nil {
 		writeCtx, cancel := d.writeContext(ctx)
 		defer cancel()
 		d.reportError(d.rescheduleDeferred(writeCtx, delivery, "worker shutting down", d.clock.Now().UTC()))
-		d.releaseProbe(writeCtx, ep.ID, isHalfOpenProbe)
+		d.releaseProbe(writeCtx, ep.ID, isHalfOpenProbe, probeLeaseUntil)
 		return
 	}
 	if delivery.LockedUntil != nil && !delivery.LockedUntil.After(d.clock.Now().UTC()) {
 		d.deferExpiredLease(ctx, delivery)
-		d.releaseProbeCtx(ctx, ep.ID, isHalfOpenProbe)
+		d.releaseProbeCtx(ctx, ep.ID, isHalfOpenProbe, probeLeaseUntil)
 		return
 	}
 
@@ -866,13 +872,13 @@ func (d *Dispatcher) processDelivery(ctx context.Context, delivery core.Delivery
 
 	if !succeeded && ctx.Err() != nil {
 		d.reportError(d.rescheduleDeferred(writeCtx, delivery, "worker shutting down", d.clock.Now().UTC()))
-		d.releaseProbe(writeCtx, ep.ID, isHalfOpenProbe)
+		d.releaseProbe(writeCtx, ep.ID, isHalfOpenProbe, probeLeaseUntil)
 		return
 	}
 	leaseExpired := delivery.LockedUntil != nil && !delivery.LockedUntil.After(d.clock.Now().UTC())
 	_, fenced := d.store.(core.FencedDeliveryStore)
 	if leaseExpired && !succeeded && !fenced {
-		d.releaseProbe(writeCtx, ep.ID, isHalfOpenProbe)
+		d.releaseProbe(writeCtx, ep.ID, isHalfOpenProbe, probeLeaseUntil)
 		return
 	}
 
@@ -934,28 +940,35 @@ func (d *Dispatcher) processDelivery(ctx context.Context, delivery core.Delivery
 	if leaseLost {
 		return
 	}
+	if isHalfOpenProbe && !failAt.Before(probeLeaseUntil) {
+		return
+	}
 	_, failErr := d.store.RecordEndpointFailure(writeCtx, ep.ID, policy, failAt)
 	d.reportError(failErr)
 }
 
 // releaseProbe returns a half-open circuit acquired by this delivery to open when no HTTP
-// attempt will be made, so the endpoint is not stranded until the probe lease expires.
-func (d *Dispatcher) releaseProbe(ctx context.Context, endpointID string, isProbe bool) {
+// attempt will be made, fenced on probeLeaseUntil so an expired probe cannot clobber another.
+func (d *Dispatcher) releaseProbe(ctx context.Context, endpointID string, isProbe bool, probeLeaseUntil time.Time) {
 	if !isProbe {
 		return
 	}
+	now := d.clock.Now().UTC()
+	if !now.Before(probeLeaseUntil) {
+		return
+	}
 	if r, ok := d.store.(core.HalfOpenProbeReleaser); ok {
-		d.reportError(r.ReleaseHalfOpenProbe(ctx, endpointID, d.clock.Now().UTC()))
+		d.reportError(r.ReleaseHalfOpenProbe(ctx, endpointID, probeLeaseUntil, now))
 	}
 }
 
-func (d *Dispatcher) releaseProbeCtx(ctx context.Context, endpointID string, isProbe bool) {
+func (d *Dispatcher) releaseProbeCtx(ctx context.Context, endpointID string, isProbe bool, probeLeaseUntil time.Time) {
 	if !isProbe {
 		return
 	}
 	writeCtx, cancel := d.writeContext(ctx)
 	defer cancel()
-	d.releaseProbe(writeCtx, endpointID, true)
+	d.releaseProbe(writeCtx, endpointID, true, probeLeaseUntil)
 }
 
 // deferExpiredLease returns a delivery whose lease lapsed before its HTTP attempt started to

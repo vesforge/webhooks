@@ -97,7 +97,31 @@ func (s *Store) Inbound() *InboundStore {
 }
 
 // Migrate executes the embedded MySQL schema migrations statement-by-statement.
-func (s *Store) Migrate(ctx context.Context) error {
+// A session-level GET_LOCK serializes concurrent Migrate calls for the same table prefix.
+func (s *Store) Migrate(ctx context.Context) (retErr error) {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("mysql: acquire migration connection: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	lockName := "vesforge_wh_mig_" + s.normalizedPrefix()
+	var acquired sql.NullInt64
+	if err := conn.QueryRowContext(ctx, "SELECT GET_LOCK(?, 30)", lockName).Scan(&acquired); err != nil {
+		return fmt.Errorf("mysql: acquire migration lock %s: %w", lockName, err)
+	}
+	if !acquired.Valid || acquired.Int64 != 1 {
+		return fmt.Errorf("mysql: failed to acquire migration lock %s", lockName)
+	}
+	defer func() {
+		unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		var released sql.NullInt64
+		if err := conn.QueryRowContext(unlockCtx, "SELECT RELEASE_LOCK(?)", lockName).Scan(&released); err != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("mysql: release migration lock %s: %w", lockName, err))
+		}
+	}()
+
 	entries, err := fs.ReadDir(migrations.MySQLFS, "mysql")
 	if err != nil {
 		return fmt.Errorf("mysql: read embedded migrations: %w", err)
@@ -112,7 +136,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 		}
 		sqlText := s.rewriteSQL(string(raw))
 		for _, stmt := range splitStatements(sqlText) {
-			if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+			if _, err := conn.ExecContext(ctx, stmt); err != nil {
 				return fmt.Errorf("mysql: apply migration %s: %w", entry.Name(), err)
 			}
 		}
@@ -337,13 +361,18 @@ func rewriteQuotedIndexNames(sqlText, prefix string) string {
 
 // splitStatements splits MySQL/MariaDB SQL text on top-level semicolons while respecting
 // line comments (-- and #), block comments (/* */), single/double-quoted strings, and backtick identifiers.
+// Comment-only fragments are skipped.
 func splitStatements(sqlText string) []string {
 	var (
-		out   []string
-		start int
-		n     = len(sqlText)
+		out     []string
+		start   int
+		hasCode bool
+		n       = len(sqlText)
 	)
 	flush := func(end int) {
+		if !hasCode {
+			return
+		}
 		trimmed := strings.TrimSpace(sqlText[start:end])
 		if trimmed != "" {
 			out = append(out, trimmed)
@@ -352,6 +381,10 @@ func splitStatements(sqlText string) []string {
 
 	for i := 0; i < n; {
 		ch := sqlText[i]
+		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+			i++
+			continue
+		}
 		// Line comment: -- ...\n
 		if ch == '-' && i+1 < n && sqlText[i+1] == '-' {
 			i += 2
@@ -381,6 +414,14 @@ func splitStatements(sqlText string) []string {
 			}
 			continue
 		}
+		if ch == ';' {
+			flush(i)
+			i++
+			start = i
+			hasCode = false
+			continue
+		}
+		hasCode = true
 		// Single or double quoted string literal (handles ''/"" and backslash escapes)
 		if ch == '\'' || ch == '"' {
 			quote := ch
@@ -416,12 +457,6 @@ func splitStatements(sqlText string) []string {
 				}
 				i++
 			}
-			continue
-		}
-		if ch == ';' {
-			flush(i)
-			i++
-			start = i
 			continue
 		}
 		i++

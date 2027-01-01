@@ -18,6 +18,9 @@ type AttemptStore struct {
 
 // RecordAttempt appends an HTTP delivery attempt entry, sanitizing UTF-8 strings before storage.
 func (a *AttemptStore) RecordAttempt(ctx context.Context, attempt core.DeliveryAttempt) error {
+	if err := core.ValidateAttempt(attempt); err != nil {
+		return err
+	}
 	id := attempt.ID
 	if id == "" {
 		id = core.GenerateID(attempt.CreatedAt)

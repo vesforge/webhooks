@@ -137,15 +137,47 @@ func TestNewDispatcherNormalizesLeaseShorterThanRequestTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d.leaseDuration <= 20*time.Second {
-		t.Fatalf("lease %v must exceed request timeout", d.leaseDuration)
+	if d.leaseDuration < 20*time.Second+postHTTPWriteTimeout {
+		t.Fatalf("lease %v must be at least timeout + postHTTPWriteTimeout", d.leaseDuration)
 	}
+
+	// Margin gap: lease > timeout but < timeout + postHTTPWriteTimeout must still be raised.
+	dMargin, err := NewDispatcher(core.NewMemoryStore(), WithRequestTimeout(28*time.Second), WithLeaseDuration(30*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dMargin.leaseDuration != 28*time.Second+postHTTPWriteTimeout {
+		t.Fatalf("lease %v, want %v", dMargin.leaseDuration, 28*time.Second+postHTTPWriteTimeout)
+	}
+
+	// Custom client with zero Timeout inherits WithRequestTimeout without mutating caller client.
+	orig := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, nil })}
+	dCustom, err := NewDispatcher(core.NewMemoryStore(), WithHTTPClient(orig), WithRequestTimeout(7*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if orig.Timeout != 0 {
+		t.Fatalf("caller client mutated: timeout=%v", orig.Timeout)
+	}
+	if dCustom.httpClient.Timeout != 7*time.Second {
+		t.Fatalf("custom client timeout = %v, want 7s", dCustom.httpClient.Timeout)
+	}
+}
+
+type waveSpyStore struct {
+	*core.MemoryStore
+	limits []int
+}
+
+func (s *waveSpyStore) ClaimBatch(ctx context.Context, workerID string, limit int, leaseDuration time.Duration, now time.Time) ([]core.Delivery, error) {
+	s.limits = append(s.limits, limit)
+	return s.MemoryStore.ClaimBatch(ctx, workerID, limit, leaseDuration, now)
 }
 
 func TestPollOnceClaimsInConcurrencySizedWaves(t *testing.T) {
 	ctx := context.Background()
 	clk := newFakeClock(time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC))
-	store := core.NewMemoryStore()
+	store := &waveSpyStore{MemoryStore: core.NewMemoryStore()}
 	_ = store.CreateEndpoint(ctx, core.Endpoint{ID: "ep", URL: "https://example.com/h", Secret: "whsec_dGVzdA==", Status: core.EndpointActive,
 		CircuitState: core.CircuitClosed, CreatedAt: clk.Now(), UpdatedAt: clk.Now()})
 	for i := 0; i < 7; i++ {
@@ -156,6 +188,55 @@ func TestPollOnceClaimsInConcurrencySizedWaves(t *testing.T) {
 	if err != nil || n != 6 {
 		t.Fatalf("PollOnce = (%d, %v), want 6", n, err)
 	}
+	if len(store.limits) != 3 || store.limits[0] != 2 || store.limits[1] != 2 || store.limits[2] != 2 {
+		t.Fatalf("expected 3 waves of limit=2, got %v", store.limits)
+	}
+}
+
+func TestPollOnceCancelledContextDoesNotLoop(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC))
+	store := &waveSpyStore{MemoryStore: core.NewMemoryStore()}
+	_ = store.CreateEndpoint(context.Background(), core.Endpoint{ID: "ep", URL: "https://example.com/h", Secret: "whsec_dGVzdA==", Status: core.EndpointActive,
+		CircuitState: core.CircuitClosed, CreatedAt: clk.Now(), UpdatedAt: clk.Now()})
+	for i := 0; i < 4; i++ {
+		_, _ = Enqueue(context.Background(), store, EnqueueRequest{EndpointID: "ep", EventType: fmt.Sprintf("e%d", i), Payload: []byte(`{}`)}, WithClock(clk))
+	}
+	d, _ := NewDispatcher(store, WithClock(clk), WithConcurrency(2), WithBatchSize(4), WithHTTPClient(okTransport()))
+
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	n, err := d.PollOnce(cancelledCtx)
+	if n != 0 || err != context.Canceled {
+		t.Fatalf("PollOnce(cancelled) = (%d, %v), want (0, context.Canceled)", n, err)
+	}
+	if len(store.limits) != 0 {
+		t.Fatalf("expected 0 ClaimBatch calls on pre-cancelled ctx, got %v", store.limits)
+	}
+
+	// Cancel right inside ClaimBatch so processBatch defers all wave rows (dispatched==0): must not loop.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	cancelOnClaim := &cancelOnClaimStore{MemoryStore: store.MemoryStore, cancel: cancel2}
+	d2, _ := NewDispatcher(cancelOnClaim, WithClock(clk), WithConcurrency(2), WithBatchSize(4), WithHTTPClient(okTransport()))
+	n2, err2 := d2.PollOnce(ctx2)
+	if err2 != nil || n2 != 0 {
+		t.Fatalf("PollOnce(cancel-on-claim) = (%d, %v), want (0, nil)", n2, err2)
+	}
+	if cancelOnClaim.calls != 1 {
+		t.Fatalf("expected exactly 1 ClaimBatch call, got %d", cancelOnClaim.calls)
+	}
+}
+
+type cancelOnClaimStore struct {
+	*core.MemoryStore
+	cancel context.CancelFunc
+	calls  int
+}
+
+func (s *cancelOnClaimStore) ClaimBatch(ctx context.Context, workerID string, limit int, leaseDuration time.Duration, now time.Time) ([]core.Delivery, error) {
+	s.calls++
+	batch, err := s.MemoryStore.ClaimBatch(ctx, workerID, limit, leaseDuration, now)
+	s.cancel()
+	return batch, err
 }
 
 func TestWithHTTPClientCopiesAndBlocksRedirects(t *testing.T) {

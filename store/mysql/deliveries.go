@@ -30,6 +30,12 @@ func (d *DeliveryStore) InsertDeliveries(ctx context.Context, deliveries []core.
 		return nil
 	}
 
+	for _, del := range deliveries {
+		if err := core.ValidateDelivery(del); err != nil {
+			return err
+		}
+	}
+
 	table := d.store.tableName("webhook_deliveries")
 	exec := d.store.txOrDB(ctx)
 	var ownedTx *sql.Tx
@@ -43,11 +49,6 @@ func (d *DeliveryStore) InsertDeliveries(ctx context.Context, deliveries []core.
 		exec = ownedTx
 	}
 	nowFallback := time.Now().UTC().Truncate(time.Microsecond)
-	for _, del := range deliveries {
-		if err := core.ValidateDelivery(del); err != nil {
-			return err
-		}
-	}
 
 	for start := 0; start < len(deliveries); start += batchChunkSize {
 		end := min(start+batchChunkSize, len(deliveries))
@@ -142,7 +143,7 @@ func (d *DeliveryStore) ClaimBatch(ctx context.Context, workerID string, limit i
 	}
 
 	nowUTC := now.UTC().Truncate(time.Microsecond)
-	leaseEnd := nowUTC.Add(leaseDuration)
+	leaseEnd := now.UTC().Add(leaseDuration).Truncate(time.Microsecond)
 	table := d.store.tableName("webhook_deliveries")
 
 	pendingQuery := fmt.Sprintf(`
@@ -590,7 +591,7 @@ func (d *DeliveryStore) PruneDeliveries(ctx context.Context, deliveredBefore tim
 			FOR UPDATE SKIP LOCKED
 		`, deliveriesTable)
 
-		rows, err := tx.QueryContext(ctx, selectQuery, deliveredBefore.UTC(), limit)
+		rows, err := tx.QueryContext(ctx, selectQuery, deliveredBefore.UTC().Truncate(time.Microsecond), limit)
 		if err != nil {
 			return fmt.Errorf("mysql: select deliveries to prune: %w", err)
 		}

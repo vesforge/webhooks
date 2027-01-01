@@ -6,12 +6,17 @@ import (
 	"errors"
 	"io"
 	"net/http"
+
+	"github.com/vesforge/webhooks/core"
 )
 
 type verifiedEventContextKey struct{}
 
 // WithVerifiedEvent returns a copy of ctx carrying the verified inbound event.
 func WithVerifiedEvent(ctx context.Context, ev VerifiedEvent) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return context.WithValue(ctx, verifiedEventContextKey{}, ev)
 }
 
@@ -201,7 +206,8 @@ func httpStatusForVerifyError(err error) int {
 		errors.Is(err, ErrMissingTimestamp),
 		errors.Is(err, ErrInvalidTimestamp),
 		errors.Is(err, ErrMissingWebhookID),
-		errors.Is(err, ErrInvalidWebhookID):
+		errors.Is(err, ErrInvalidWebhookID),
+		errors.Is(err, core.ErrInvalidInboundEvent):
 		return http.StatusBadRequest
 	case errors.Is(err, ErrInvalidSignature),
 		errors.Is(err, ErrTimestampExpired):

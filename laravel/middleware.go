@@ -1,6 +1,7 @@
 package webhooks
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -11,6 +12,16 @@ import (
 	"github.com/vesforge/webhooks/core"
 	"github.com/vesforge/webhooks/inbound"
 )
+
+type validationStubDeduplicator struct{}
+
+func (validationStubDeduplicator) RecordIfAbsent(context.Context, string, string, time.Time, time.Time) (bool, error) {
+	return true, nil
+}
+
+func (validationStubDeduplicator) Delete(context.Context, string, string) error {
+	return nil
+}
 
 // VerifyWebhook is a Laravel Go HTTP middleware that verifies inbound webhook
 // signatures, enforces payload size limits and replay tolerance, optionally
@@ -138,7 +149,21 @@ func NewVerifyWebhook(cfg VerifyWebhook) (VerifyWebhook, error) {
 		return cfg, nil
 	}
 	needsRequestStore := cfg.Deduplicate && cfg.Deduplicator == nil
-	v, err := cfg.buildVerifier(nil)
+	if needsRequestStore {
+		if err := core.ValidateSQLIdentifier(cfg.Schema); err != nil {
+			return VerifyWebhook{}, fmt.Errorf("webhooks: invalid VerifyWebhook configuration: %w", err)
+		}
+		if err := core.ValidateTablePrefix(cfg.TablePrefix); err != nil {
+			return VerifyWebhook{}, fmt.Errorf("webhooks: invalid VerifyWebhook configuration: %w", err)
+		}
+	}
+	var dedup inbound.Deduplicator
+	if cfg.Deduplicator != nil {
+		dedup = cfg.Deduplicator
+	} else if needsRequestStore {
+		dedup = validationStubDeduplicator{}
+	}
+	v, err := cfg.buildVerifier(dedup)
 	if err != nil {
 		return VerifyWebhook{}, fmt.Errorf("webhooks: invalid VerifyWebhook configuration: %w", err)
 	}
@@ -252,7 +277,8 @@ func mapVerifyError(err error, rejectDuplicates bool) *web.Response {
 		errors.Is(err, inbound.ErrMissingTimestamp),
 		errors.Is(err, inbound.ErrInvalidTimestamp),
 		errors.Is(err, inbound.ErrMissingWebhookID),
-		errors.Is(err, inbound.ErrInvalidWebhookID):
+		errors.Is(err, inbound.ErrInvalidWebhookID),
+		errors.Is(err, core.ErrInvalidInboundEvent):
 		return plainError(http.StatusBadRequest, err.Error())
 	case errors.Is(err, inbound.ErrInvalidSignature),
 		errors.Is(err, inbound.ErrTimestampExpired):
