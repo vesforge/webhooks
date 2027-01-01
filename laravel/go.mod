@@ -2,10 +2,8 @@ module github.com/vesforge/webhooks/laravel
 
 go 1.27
 
-replace github.com/vesforge/webhooks => ../
-
 require (
-	github.com/vesforge/webhooks v0.0.0
+	github.com/vesforge/webhooks v0.1.0
 	go.laravel.com v0.7.0
 )
 
